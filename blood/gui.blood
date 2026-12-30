@@ -1,0 +1,1365 @@
+/// Interfaz de escritorio nativa de PosterMaker escrita en Blood (pkg/ui).
+namespace postermaker_gui
+
+const WIN_W: f32 = 1180.0
+const WIN_H: f32 = 960.0
+
+enum Msg {
+    Poll
+    AddImage
+    ClosePicker
+    EnterDir(str)
+    PickFile(str)
+    SelectSource(u64)
+    RemoveSource(u64)
+    SetDimMode(u64)
+    ToggleSizeMenu
+    SetPages(u64)
+    TogglePaperMenu
+    ToggleDpiMenu
+    SetPaper(postermaker.Paper)
+    SetOrientation(postermaker.Orientation)
+    SetColor(postermaker.ColorMode)
+    SetMargin(f32)
+    SetOverlap(f32)
+    SetDpi(u64)
+    ToggleMarks
+    ToggleLabels
+    ToggleGuide
+    ToggleSeparate
+    Generate
+    Calibrate
+    OpenPath(str)
+    ToggleTheme
+    Quit
+}
+
+struct SourceItem {
+    name: str
+    path: str
+    w: u64
+    h: u64
+    image_id: ui.ImageId
+    thumb_id: ui.ImageId
+}
+
+struct PickerEntry {
+    name: str
+    path: str
+    is_dir: bool
+}
+
+struct ResultInfo {
+    title: str
+    detail: str
+    path: str
+    folder: str
+    size: str
+}
+
+struct AppState {
+    sources: Vec<SourceItem> = []
+    selected: u64 = 0
+
+    dim_mode: u64 = 0
+    pages: u64 = 3
+    size_menu_open: bool = false
+    paper_menu_open: bool = false
+    dpi_menu_open: bool = false
+    paper: postermaker.Paper = .Letter
+    orientation: postermaker.Orientation = .Portrait
+    color_mode: postermaker.ColorMode = .Color
+    margin: f32 = 3.0
+    overlap: f32 = 0.0
+    dpi: u64 = 300
+    marks: bool = false
+    labels: bool = false
+    guide: bool = false
+    separate: bool = false
+
+    picker_open: bool = false
+    picker_dir: str = ""
+    picker_entries: Vec<PickerEntry> = []
+    picker_note: str = ""
+
+    pending_list: Option<str> = .None
+    pending_add: Vec<str> = []
+    pending_generate: bool = false
+    pending_calibrate: bool = false
+    pending_open: Option<str> = .None
+
+    last_result: Option<ResultInfo> = .None
+    error_msg: str = ""
+    status_msg: str = ""
+    output_dir: str = ""
+    generating: bool = false
+    light: bool = true
+    pending_file_dialog: bool = false
+}
+
+const PAPER_LABELS: [str; 6] = [
+    "Carta (216 × 279 mm)",
+    "A4 (210 × 297 mm)",
+    "A3 (297 × 420 mm)",
+    "A5 (148 × 210 mm)",
+    "Oficio / Legal (216 × 356 mm)",
+    "Tabloide (279 × 432 mm)",
+]
+const PAPER_VALUES: [postermaker.Paper; 6] = [.Letter, .A4, .A3, .A5, .Legal, .Tabloid]
+const DPI_LABELS: [str; 3] = ["150 ppp", "300 ppp (recomendado)", "600 ppp (alta resolución)"]
+const DPI_VALUES: [u64; 3] = [150, 300, 600]
+const PAGE_OPTIONS: [str; 10] = ["1 hoja", "2 hojas", "3 hojas", "4 hojas", "5 hojas", "6 hojas", "7 hojas", "8 hojas", "9 hojas", "10 hojas"]
+
+fn paper_index(p: postermaker.Paper) -> u64 {
+    for i in 0..6u64 {
+        if PAPER_VALUES[i] == p { return i }
+    }
+    0
+}
+
+fn dpi_index(d: u64) -> u64 {
+    if d == 150 { 0 } else if d == 300 { 1 } else if d == 600 { 2 } else { 1 }
+}
+
+fn orientation_index(o: postermaker.Orientation) -> u64 {
+    if o == .Portrait { 0 } else { 1 }
+}
+
+fn color_index(c: postermaker.ColorMode) -> u64 {
+    if c == .Color { 0 } else if c == .Grayscale { 1 } else { 2 }
+}
+
+fn theme_mode(s: AppState) -> ui.tokens.Theme {
+    if s.light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+}
+
+fn human_size(size: u64) -> str {
+    if size < 1024 { return "$size B" }
+    let value = size.to_f64()
+    if size < 1024 * 1024 { return "${postermaker.fmt_dec(value / 1024.0, 1)} KB" }
+    if size < 1024 * 1024 * 1024 { return "${postermaker.fmt_dec(value / 1048576.0, 1)} MB" }
+    "${postermaker.fmt_dec(value / 1073741824.0, 1)} GB"
+}
+
+fn stem(path: str) -> str {
+    let parts = std.text.split(path, "/")
+    let base = parts[parts.len() - 1].clone()
+    let p = std.text.rsplit_once(base, ".") catch { NotFound { .. } => return base }
+    if p.before.is_empty() { return base }
+    p.before.clone()
+}
+
+fn parent_dir(dir: str) -> str {
+    if dir == "/" || dir.is_empty() { return "/" }
+    let p = std.path.parent(dir) catch { NotFound { .. } => return "/" }
+    if p.is_empty() || p == "." { "/" } else { p }
+}
+
+fn is_image_name(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    low.ends_with(".jpg") || low.ends_with(".jpeg") || low.ends_with(".png") || low.ends_with(".webp")
+}
+
+fn read_file(path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .Err("No se pudo leer: $path") }
+    .Ok(bytes)
+}
+
+fn write_file(path: str, bytes: Vec<u8>) -> Result<(), str> needs { std.sys.Fs } {
+    let parent = std.path.parent(path) catch { NotFound { .. } => "." }
+    if parent != "." && parent != "/" {
+        std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => return .Err("No se pudo crear el directorio: $parent") }
+    }
+    std.sys.Fs.write(path, bytes) catch { std.sys.IoError { .. } => return .Err("No se pudo escribir: $path") }
+    .Ok(())
+}
+
+fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+fn default_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    let pics = std.path.join(home, "Pictures")
+    if file_exists(pics) { return pics }
+    if file_exists(home) { return home }
+    "."
+}
+
+fn output_directory() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("POSTERMAKER_OUTPUT") is .Some(v) {
+        if !v.trim().is_empty() { return v.trim().clone() }
+    }
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let docs = std.path.join(home, "Documentos")
+    if file_exists(docs) { return docs }
+    "/tmp/postermaker-blood"
+}
+
+fn options_from_state(s: AppState) -> postermaker.GenerateOptions {
+    let pages_wide = if s.dim_mode == 0 { s.pages } else { 0 }
+    let pages_high = if s.dim_mode == 1 { s.pages } else { 0 }
+    postermaker.GenerateOptions {
+        pages_wide,
+        pages_high,
+        paper: s.paper,
+        orientation: s.orientation,
+        margins: postermaker.Margins.uniform(s.margin.to_f64()),
+        dpi: s.dpi,
+        overlap_mm: s.overlap.to_f64(),
+        marks: s.marks,
+        labels: s.labels,
+        color_mode: s.color_mode,
+        assembly_guide: s.guide,
+        jpeg_quality: 92,
+    }
+}
+
+fn preview_grid(s: AppState) -> Option<postermaker.Grid> {
+    if s.sources.len() == 0 { return .None }
+    if s.selected >= s.sources.len() { return .None }
+    let src = s.sources[s.selected]
+    let pw = if s.dim_mode == 0 { s.pages } else { 0 }
+    let ph = if s.dim_mode == 1 { s.pages } else { 0 }
+    let margins = postermaker.Margins.uniform(s.margin.to_f64())
+    postermaker.compute_grid(src.w, src.h, pw, ph, s.paper, s.orientation, margins).ok()
+}
+
+fn preview_error(s: AppState) -> str {
+    if s.sources.len() == 0 { return "Añade una imagen para empezar." }
+    if s.selected >= s.sources.len() { return "" }
+    let src = s.sources[s.selected]
+    let pw = if s.dim_mode == 0 { s.pages } else { 0 }
+    let ph = if s.dim_mode == 1 { s.pages } else { 0 }
+    let margins = postermaker.Margins.uniform(s.margin.to_f64())
+    match postermaker.compute_grid(src.w, src.h, pw, ph, s.paper, s.orientation, margins) {
+        .Ok(_) => "",
+        .Err(msg) => msg,
+    }
+}
+
+fn paint_grid(mut c: ui.canvas.Ctx, g: postermaker.Grid, w: f32, h: f32) {
+    let white = ui.canvas.StrokeStyle { width: 3.0, ink: ui.Color.srgb(255u8, 255u8, 255u8, 0.85), caps: 0u32 }
+    let orange = ui.canvas.StrokeStyle { width: 1.6, ink: ui.Color.srgb(228u8, 87u8, 46u8, 1.0), caps: 0u32 }
+    for col in 1..g.pages_wide {
+        let x = w * ((col.to_f64() * g.usable_width_mm) / g.poster_width_mm).to_f32()
+        c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, h), white)
+        c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, h), orange)
+    }
+    for row in 1..g.pages_high {
+        let y = h * ((row.to_f64() * g.usable_height_mm) / g.poster_height_mm).to_f32()
+        c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(w, y), white)
+        c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(w, y), orange)
+    }
+}
+
+// ---------------- Draw helpers ----------------
+
+fn draw_header(s: AppState, mut v: ui.View<Msg>, p: Pal) {
+    v.col("header-wrap", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, |mut v| {
+        v.row("header", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }, |mut v| {
+            brand_mark(mut v, p)
+            let brand_st = v.style(ui.Style { font: serif(25.0), color: .Some(p.ink) })
+            v.text("brand", "PosterMaker", brand_st)
+            let tag_st = v.style(ui.Style { font: mono_text_style(9.5), color: .Some(p.muted) })
+            v.text_box("tag", "BLOOD NATIVE", .Hug, .Fixed { pt: 20.0 }, tag_st)
+            v.space()
+            let theme_label = if s.light { "Tema oscuro" } else { "Tema claro" }
+            let icon_kind = if s.light { 1u8 } else { 0u8 }
+            icon_pill_btn(mut v, "theme-toggle", theme_label, Msg.ToggleTheme, p, icon_kind)
+            icon_pill_btn(mut v, "quit", "Salir", Msg.Quit, p, 3u8)
+        })
+        let line_st = v.style(ui.Style { bg: .Some(p.line_strong) })
+        v.rect("header-line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st })
+    })
+}
+
+fn mono_text_style(size: f32) -> ui.Font {
+    mono(size)
+}
+
+fn draw_badge(mut v: ui.View<Msg>, key: str, text: str, ok: bool, p: Pal) {
+    let bg = if ok { p.green_soft } else { p.amber_soft }
+    let fg = if ok { p.green } else { p.amber }
+    let st = v.style(ui.Style { radius: 999.0, corners: .Capsule, bg: .Some(bg), pad: ui.Insets.xy(8.0, 3.0) })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: st }) { mut v =>
+        let ts = v.style(ui.Style { font: mono(9.5), color: .Some(fg) })
+        v.text("label", text, ts)
+    }
+}
+
+fn draw_batch_bar(s: AppState, mut v: ui.View<Msg>, p: Pal) {
+    if s.sources.len() == 0 { return }
+    let count = s.sources.len()
+    let cells = count + 1u64
+    let per_row: u64 = 9u64
+    let rows = (cells + per_row - 1u64) / per_row
+    let visible_rows = std.num.min<u64>(rows, 2u64)
+    let thumbs_h = visible_rows.to_f32() * 64.0 - 6.0
+    let bar_st = v.style(ui.Style {
+        radius: 12.0
+        corners: .Rounded
+        bg: .Some(p.surface_soft)
+        border_w: 1.0
+        border: .Some(p.line)
+        pad: ui.Insets { left: 14.0, top: 10.0, right: 14.0, bottom: 10.0 }
+    })
+    v.col("batch-bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: bar_st }, |mut v| {
+        v.row("batch-head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+            let count_text = if count == 1u64 { "1 imagen" } else { "${count} imágenes" }
+            let pill_st = v.style(ui.Style {
+                radius: 999.0
+                corners: .Capsule
+                bg: .Some(p.accent_soft)
+                pad: ui.Insets.xy(8.0, 3.0)
+            })
+            v.row("batch-count", ui.Box { w: .Hug, h: .Hug, align: .Center, style: pill_st }) { mut v =>
+                let ct = v.style(ui.Style { font: sans(10.0, ui.FACE_BOLD), color: .Some(p.accent) })
+                v.text("count-text", count_text, ct)
+            }
+            v.space()
+            let hint = if count > 1u64 { "Selecciona una miniatura para verla" } else { "Añade más imágenes para crear un lote" }
+            let ht = v.style(ui.Style { font: sans(11.0, ui.FACE_REGULAR), color: .Some(p.muted) })
+            v.text("batch-hint", hint, ht)
+        }
+        v.scroll("batch-thumbs-scroll", ui.Box { w: .Fill, h: .Fixed { pt: thumbs_h }, gap: 6.0 }) { mut v =>
+            for r in 0..rows {
+                let first = r * per_row
+                let last = std.num.min<u64>(cells, first + per_row)
+                v.row("batch-row_${r}", ui.Box { w: .Fill, h: .Fixed { pt: 58.0 }, gap: 8.0, align: .Center }) { mut v =>
+                    for j in first..last {
+                        if j < count {
+                            let idx = j
+                            let item = s.sources[idx]
+                            let selected = idx == s.selected
+                            let id = v.scope_id().child("batch_item_${idx}")
+                            let ring_st = v.style(ui.Style {
+                                radius: 10.0
+                                corners: .Rounded
+                                bg: .Some(if selected { p.accent_soft } else { ui.Color.clear() })
+                                pad: ui.Insets.all(2.0)
+                                focus_for: id
+                            })
+                            v.stack("batch_item_${idx}", ui.Box { w: .Fixed { pt: 62.0 }, h: .Fixed { pt: 62.0 }, align: .Center, justify: .Center, style: ring_st }) { mut v =>
+                                let img_box_st = v.style(ui.Style {
+                                    radius: 8.0
+                                    corners: .Rounded
+                                    bg: .Some(p.surface)
+                                    border_w: 2.0
+                                    border: .Some(if selected { p.accent } else { p.line })
+                                    clip_children: true
+                                })
+                                v.stack("thumb-box", ui.Box { w: .Fixed { pt: 58.0 }, h: .Fixed { pt: 58.0 }, style: img_box_st }) { mut v =>
+                                    v.image("thumb-img", ui.Size { w: 58.0, h: 58.0 }, item.thumb_id)
+                                    v.row("thumb-top", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .SpaceBetween, pad: ui.Insets.all(4.0) }) { mut v =>
+                                        let num_st = v.style(ui.Style {
+                                            radius: 6.0
+                                            corners: .Rounded
+                                            bg: .Some(ui.Color.srgb(17u8, 17u8, 19u8, 0.82))
+                                            border_w: 1.0
+                                            border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.28))
+                                            pad: ui.Insets.xy(5.0, 0.0)
+                                        })
+                                        v.row("num", ui.Box { w: .Hug, h: .Fixed { pt: 18.0 }, align: .Center, style: num_st }) { mut v =>
+                                            let nt = v.style(ui.Style { font: sans(9.5, ui.FACE_BOLD), color: .Some(p.on_accent) })
+                                            let num_str = "${idx + 1}"
+                                            v.text("num-text", num_str, nt)
+                                        }
+                                        let rm_id = v.scope_id().child("rm_${idx}")
+                                        let rm_st = v.style(ui.Style {
+                                            corners: .Circle
+                                            bg: .Some(ui.Color.srgb(17u8, 17u8, 19u8, 0.82))
+                                            hover_bg: .Some(p.red)
+                                            pressed_bg: .Some(p.red)
+                                            focus_for: rm_id
+                                        })
+                                        v.col("rm_${idx}", ui.Box { w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center, style: rm_st }) { mut v =>
+                                            v.canvas("rm-x", ui.Size { w: 14.0, h: 14.0 }, |mut c, _| paint_x(mut c, p.on_accent))
+                                        }
+                                        v.on_click(Msg.RemoveSource(idx))
+                                    }
+                                }
+                            }
+                            v.on_click(Msg.SelectSource(idx))
+                        } else {
+                            let add_id = v.scope_id().child("batch_add")
+                            let add_st = v.style(ui.Style {
+                                radius: 8.0
+                                corners: .Rounded
+                                bg: .Some(p.surface)
+                                hover_bg: .Some(p.accent_soft)
+                                pressed_bg: .Some(p.accent_soft)
+                                border_w: 1.5
+                                border: .Some(p.line_strong)
+                                focus_for: add_id
+                            })
+                            v.col("batch_add", ui.Box { w: .Fixed { pt: 58.0 }, h: .Fixed { pt: 58.0 }, align: .Center, justify: .Center, gap: 3.0, style: add_st }) { mut v =>
+                                v.canvas("add-plus", ui.Size { w: 16.0, h: 16.0 }, |mut c, _| paint_plus(mut c, p.muted))
+                                let at = v.style(ui.Style { font: mono(8.0), color: .Some(p.muted) })
+                                v.text("add-label", "Añadir", at)
+                            }
+                            v.on_click(Msg.AddImage)
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn draw_preview_panel(s: AppState, mut v: ui.View<Msg>, p: Pal) {
+    let card = card_style(mut v, p, 22.0)
+    v.col("preview-panel", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: card }, |mut v| {
+        v.row("preview-head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+            v.col("preview-titles", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+                let k = kicker_text(mut v, "k", "VISTA PREVIA", p)
+                v.text("kicker", "VISTA PREVIA", k)
+                let t = section_title(mut v, "t", "Vista previa", p)
+                v.text("title", "Vista previa", t)
+            }
+        }
+        if s.sources.len() == 0 {
+            let empty_st = v.style(ui.Style {
+                radius: 14.0
+                corners: .Rounded
+                bg: .Some(p.surface_soft)
+                border_w: 1.5
+                border: .Some(p.line_strong)
+            })
+            v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 6.0, style: empty_st }) { mut v =>
+                v.canvas("drop-icon", ui.Size { w: 64.0, h: 64.0 }, |mut c, _| paint_dropzone(mut c, p.accent))
+                let et = v.style(ui.Style { font: serif(24.0), color: .Some(p.ink) })
+                v.text("empty-title", "Elige tus imágenes", et)
+                let cs = v.style(ui.Style { font: sans(13.0, ui.FACE_REGULAR), color: .Some(p.muted) })
+                v.text("empty-copy", "Abre el selector del sistema y elige una o varias imágenes", cs)
+                let meta_st = v.style(ui.Style { radius: 999.0, corners: .Capsule, bg: .Some(p.ink.with_alpha(0.07)), pad: ui.Insets.xy(10.0, 5.0) })
+                v.row("meta", ui.Box { w: .Hug, h: .Hug, align: .Center, style: meta_st }) { mut v =>
+                    let mt = v.style(ui.Style { font: mono(9.5), color: .Some(p.muted) })
+                    v.text("meta-text", "JPG · PNG · WEBP", mt)
+                }
+                v.spacer("gap", .Fixed { pt: 8.0 }, .Fixed { pt: 1.0 })
+                v.col("cta", ui.Box { w: .Fixed { pt: 230.0 }, h: .Hug }) { mut v =>
+                    primary_btn(mut v, "empty-add", "Añadir imagen", Msg.AddImage, p, false, 46.0)
+                }
+                v.spacer("gap2", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
+                let fp = v.style(ui.Style { font: sans(11.0, ui.FACE_REGULAR), color: .Some(p.muted) })
+                v.text("empty-hint", "Procesamiento 100 % local · sin subir archivos a internet", fp)
+            }
+        } else {
+            let src = s.sources[s.selected]
+            let stage_st = v.style(ui.Style {
+                radius: 14.0
+                corners: .Rounded
+                bg: .Some(p.canvas)
+                pad: ui.Insets.all(16.0)
+            })
+            v.col("preview-box", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: stage_st }) { mut v =>
+                let max_w: f32 = 640.0
+                let max_h: f32 = 440.0
+                let aw = src.w.to_f32()
+                let ah = src.h.to_f32()
+                let scale = std.f32.min(max_w / aw, max_h / ah)
+                let dw = std.f32.max(1.0, aw * scale)
+                let dh = std.f32.max(1.0, ah * scale)
+                let img_st = v.style(ui.Style {
+                    radius: 2.0
+                    corners: .Rounded
+                    bg: .Some(p.surface)
+                    shadow_blur: 18.0
+                    shadow_dy: 9.0
+                    shadow_alpha: if s.light { 0.3 } else { 0.55 }
+                })
+                v.stack("preview-stack", ui.Box { w: .Fixed { pt: dw }, h: .Fixed { pt: dh }, style: img_st }) { mut v =>
+                    v.image("thumb", ui.Size { w: dw, h: dh }, src.image_id)
+                    if preview_grid(s) is .Some(g) {
+                        v.canvas("grid-overlay", ui.Size { w: dw, h: dh }, |mut c, _| paint_grid(mut c, g, dw, dh))
+                    }
+                }
+            }
+            v.row("preview-meta", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                let meta_st = v.style(ui.Style { font: mono(10.0), color: .Some(p.muted) })
+                v.text("meta", "${src.name}  ·  ${src.w} × ${src.h} px", meta_st)
+                v.space()
+                v.row("legend", ui.Box { h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                    v.canvas("legend-line", ui.Size { w: 18.0, h: 8.0 }, |mut c, _| {
+                        let st = ui.canvas.StrokeStyle { width: 2.0, ink: p.accent, caps: 0u32 }
+                        c.line(ui.canvas.Pt.new(0.0, 4.0), ui.canvas.Pt.new(18.0, 4.0), st)
+                    })
+                    let lg = v.style(ui.Style { font: mono(9.5), color: .Some(p.muted) })
+                    v.text("legend-text", "guías de corte", lg)
+                }
+                let valid = preview_grid(s) is .Some(_)
+                draw_badge(mut v, "meta-badge", if valid { "Listo" } else { "Revisa ajustes" }, valid, p)
+            }
+            draw_batch_bar(s, mut v, p)
+        }
+    })
+}
+
+fn meta_row(mut v: ui.View<Msg>, p: Pal, label: str, value: str) {
+    v.row("meta-row", ui.Box { w: .Fill, h: .Hug, align: .End, justify: .SpaceBetween }) { mut v =>
+        let ls = v.style(ui.Style { font: sans(12.5, ui.FACE_SEMIBOLD), color: .Some(p.ink) })
+        let vs = v.style(ui.Style { font: mono(10.5), color: .Some(p.accent) })
+        v.text("label", label, ls)
+        v.text("value", value, vs)
+    }
+}
+
+fn draw_options_panel(s: AppState, mut v: ui.View<Msg>, p: Pal) {
+    let card = card_style(mut v, p, 20.0)
+    v.col("options-panel", ui.Box { w: .Fixed { pt: 460.0 }, h: .Fill, gap: 12.0, style: card }, |mut v| {
+        v.col("options-titles", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+            let k = kicker_text(mut v, "k", "CONFIGURACIÓN", p)
+            v.text("kicker", "CONFIGURACIÓN", k)
+            let t = section_title(mut v, "t", "Ajustes", p)
+            v.text("title", "Ajustes", t)
+        }
+        v.scroll("options-scroll", ui.Box { h: .Fill, gap: 13.0 }) { mut v =>
+            // Tamaño
+            v.col("sec-size", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+                let size_label = "${s.pages} hojas de ${if s.dim_mode == 0 { "ancho" } else { "alto" }}"
+                meta_row(mut v, p, "Tamaño", size_label)
+                segmented(mut v, "dim-mode", ["Definir ancho", "Definir alto"], s.dim_mode, 420.0, p, |i| Msg.SetDimMode(i))
+                let page_label = PAGE_OPTIONS[s.pages - 1]
+                dropdown(mut v, "pages-select", page_label, 420.0, s.size_menu_open, p, 12.5, Msg.ToggleSizeMenu)
+            }
+            // Orientación y papel (rejilla como la web)
+            v.row("sec-paper-orient", ui.Box { w: .Fill, h: .Hug, gap: 14.0, align: .End }) { mut v =>
+                v.col("orient-col", ui.Box { w: .Fixed { pt: 206.0 }, h: .Hug, gap: 6.0 }) { mut v =>
+                    let ls = v.style(ui.Style { font: sans(12.8, ui.FACE_SEMIBOLD), color: .Some(p.ink) })
+                    v.text("orient-label", "Orientación", ls)
+                    orientation_segmented(mut v, "orientation", orientation_index(s.orientation), 206.0, p, |i| Msg.SetOrientation(if i == 0 { .Portrait } else { .Landscape }))
+                }
+                v.col("paper-col", ui.Box { w: .Fixed { pt: 200.0 }, h: .Hug, gap: 6.0 }) { mut v =>
+                    let ls = v.style(ui.Style { font: sans(12.8, ui.FACE_SEMIBOLD), color: .Some(p.ink) })
+                    v.text("paper-label", "Papel", ls)
+                    let paper_label = PAPER_LABELS[paper_index(s.paper)]
+                    dropdown(mut v, "paper-select", paper_label, 200.0, s.paper_menu_open, p, 10.8, Msg.TogglePaperMenu)
+                }
+            }
+            // Color
+            v.col("sec-color", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+                let ls = v.style(ui.Style { font: sans(12.8, ui.FACE_SEMIBOLD), color: .Some(p.ink) })
+                v.text("color-label", "Color", ls)
+                segmented(mut v, "color", ["Color", "Blanco y negro", "Alto contraste"], color_index(s.color_mode), 420.0, p, |i| Msg.SetColor(if i == 0 { .Color } else if i == 1 { .Grayscale } else { .Monochrome }))
+            }
+            // Margen de corte
+            v.col("sec-margin", ui.Box { h: .Hug, gap: 5.0 }) { mut v =>
+                meta_row(mut v, p, "Margen de corte", "${s.margin.to_u64()} mm")
+                web_slider(mut v, "margin", "Margen de corte", s.margin, ui.kit.SliderSpec { min: 0.0, max: 20.0, step: 1.0, width: 420.0 }, p, |val| Msg.SetMargin(std.f32.round(val)))
+            }
+            // Solapamiento
+            v.col("sec-overlap", ui.Box { h: .Hug, gap: 5.0 }) { mut v =>
+                meta_row(mut v, p, "Solapamiento", "${s.overlap.to_u64()} mm")
+                web_slider(mut v, "overlap", "Solapamiento", s.overlap, ui.kit.SliderSpec { min: 0.0, max: 10.0, step: 1.0, width: 420.0 }, p, |val| Msg.SetOverlap(std.f32.round(val)))
+            }
+            // Resolución
+            v.col("sec-resolution", ui.Box { h: .Hug, gap: 5.0 }) { mut v =>
+                let ls = v.style(ui.Style { font: sans(12.8, ui.FACE_SEMIBOLD), color: .Some(p.ink) })
+                v.text("res-label", "Resolución", ls)
+                let dpi_label = DPI_LABELS[dpi_index(s.dpi)]
+                dropdown(mut v, "dpi-select", dpi_label, 420.0, s.dpi_menu_open, p, 12.0, Msg.ToggleDpiMenu)
+            }
+            // Extras
+            v.col("sec-extras", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+                v.row("extras-r1", ui.Box { h: .Hug, gap: 16.0 }) { mut v =>
+                    v.col("ex1", ui.Box { w: .Fixed { pt: 202.0 }, h: .Hug }) { mut v =>
+                        web_toggle(mut v, "marks", "Marcas de corte", s.marks, Msg.ToggleMarks, p)
+                    }
+                    v.col("ex2", ui.Box { w: .Fixed { pt: 202.0 }, h: .Hug }) { mut v =>
+                        web_toggle(mut v, "labels", "Numerar hojas", s.labels, Msg.ToggleLabels, p)
+                    }
+                }
+                v.row("extras-r2", ui.Box { h: .Hug, gap: 16.0 }) { mut v =>
+                    v.col("ex3", ui.Box { w: .Fixed { pt: 202.0 }, h: .Hug }) { mut v =>
+                        web_toggle(mut v, "guide", "Plano de montaje", s.guide, Msg.ToggleGuide, p)
+                    }
+                    if s.sources.len() > 1 {
+                        v.col("ex4", ui.Box { w: .Fixed { pt: 202.0 }, h: .Hug }) { mut v =>
+                            web_toggle(mut v, "separate", "Pósteres por separado", s.separate, Msg.ToggleSeparate, p)
+                        }
+                    }
+                }
+            }
+        }
+        // Tarjeta resumen oscura estilo web
+        let sum_st = v.style(ui.Style {
+            radius: 13.0
+            corners: .Rounded
+            bg: .Some(p.summary_bg)
+            pad: ui.Insets { left: 16.0, top: 10.0, right: 16.0, bottom: 10.0 }
+        })
+        v.col("summary", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: sum_st }) { mut v =>
+            v.row("sum-top", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                let sk = v.style(ui.Style { font: mono(9.0), color: .Some(p.summary_muted) })
+                v.text("sum-kicker", "TAMAÑO FINAL", sk)
+                v.space()
+                if preview_grid(s) is .Some(g) {
+                    let src = s.sources[s.selected]
+                    let dx = src.w.to_f64() / (g.poster_width_mm / postermaker.MM_PER_INCH)
+                    let dy = src.h.to_f64() / (g.poster_height_mm / postermaker.MM_PER_INCH)
+                    let eff = std.f64.round(std.f64.min(dx, dy)).to_u64()
+                    let badge_st = v.style(ui.Style { radius: 999.0, corners: .Capsule, bg: .Some(p.summary_ink.with_alpha(0.12)), pad: ui.Insets.xy(7.0, 3.0) })
+                    v.row("dpi-badge", ui.Box { w: .Hug, h: .Hug, align: .Center, style: badge_st }) { mut v =>
+                        let bt = v.style(ui.Style { font: mono(8.5), color: .Some(p.summary_ink) })
+                        v.text("bt", "${eff} ppp", bt)
+                    }
+                }
+            }
+            if preview_grid(s) is .Some(g) {
+                let dims = "${postermaker.fmt_dec(g.poster_width_cm(), 1)} × ${postermaker.fmt_dec(g.poster_height_cm(), 1)} cm"
+                let d_st = v.style(ui.Style { font: serif(25.0), color: .Some(p.summary_ink) })
+                v.text("sum-dims", dims, d_st)
+                let detail = "${g.pages_wide} × ${g.pages_high} hojas (${g.total_pages()}) · ${g.paper.name()} · ${g.orientation.label()}"
+                let det_st = v.style(ui.Style { font: sans(11.0, ui.FACE_REGULAR), color: .Some(p.summary_muted) })
+                v.text("sum-detail", detail, det_st)
+            } else {
+                let err = preview_error(s)
+                let d_st = v.style(ui.Style { font: serif(22.0), color: .Some(p.summary_ink) })
+                v.text("sum-dims", "—", d_st)
+                let warn_st = v.style(ui.Style { font: sans(11.0, ui.FACE_REGULAR), color: .Some(p.amber) })
+                v.text("sum-warn", err, warn_st)
+            }
+        }
+        // Error
+        if !s.error_msg.is_empty() {
+            let e_st = v.style(ui.Style { radius: 12.0, corners: .Rounded, bg: .Some(p.red_soft), border_w: 1.0, border: .Some(p.red.with_alpha(0.4)), pad: ui.Insets.all(11.0) })
+            v.col("error-box", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: e_st }) { mut v =>
+                let et = v.style(ui.Style { font: sans(12.5, ui.FACE_SEMIBOLD), color: .Some(p.red) })
+                let em = v.style(ui.Style { font: sans(11.5, ui.FACE_REGULAR), color: .Some(p.ink_soft) })
+                v.text("error-title", "No se pudo completar la operación", et)
+                v.text("error-text", s.error_msg, em)
+            }
+        }
+        // Resultado
+        if s.last_result is .Some(res) {
+            let r_st = v.style(ui.Style { radius: 13.0, corners: .Rounded, bg: .Some(p.green_soft), border_w: 1.0, border: .Some(p.green.with_alpha(0.35)), pad: ui.Insets.all(14.0) })
+            v.col("result-card", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: r_st }) { mut v =>
+                v.row("res-head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                    let wrap = v.style(ui.Style { corners: .Circle, bg: .Some(p.green) })
+                    v.stack("check", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, style: wrap }) { mut v =>
+                        v.row("check-in", ui.Box.fill()) { mut v =>
+                            v.canvas("mark", ui.Size { w: 18.0, h: 18.0 }, |mut c, _| paint_check(mut c, p.on_accent))
+                        }
+                    }
+                    v.col("res-txt", ui.Box { h: .Hug, gap: 1.0 }) { mut v =>
+                        let rt = v.style(ui.Style { font: sans(13.0, ui.FACE_SEMIBOLD), color: .Some(p.green) })
+                        let rd = v.style(ui.Style { font: mono(9.5), color: .Some(p.muted) })
+                        v.text("res-title", res.title, rt)
+                        v.text("res-detail", res.detail, rd)
+                    }
+                }
+                let pth = v.style(ui.Style { font: mono(9.5), color: .Some(p.ink_soft) })
+                v.text_box("res-path", "${res.path}  (${res.size})", .Fill, .Fixed { pt: 16.0 }, pth)
+                v.row("res-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                    let gp = Pal { accent: p.green, accent_dark: p.green, accent_soft: p.green_soft, ..p }
+                    v.col("ra1", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        primary_btn(mut v, "open-file", "Abrir archivo", Msg.OpenPath(res.path.clone()), gp, false, 38.0)
+                    }
+                    v.col("ra2", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        secondary_fill_btn(mut v, "open-folder", "Abrir carpeta", Msg.OpenPath(res.folder.clone()), p, 38.0)
+                    }
+                }
+            }
+        }
+        if !s.status_msg.is_empty() {
+            let st = v.style(ui.Style { font: sans(11.5, ui.FACE_MEDIUM), color: .Some(p.accent) })
+            v.text("status", s.status_msg, st)
+        }
+        let can_generate = s.sources.len() > 0 && preview_grid(s) is .Some(_) && !s.generating
+        let gen_label = if s.generating { "Generando PDF…" } else { "Crear PDF" }
+        primary_btn(mut v, "generate", gen_label, Msg.Generate, p, !can_generate, 46.0)
+        v.row("cal-row", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v =>
+            subtle_btn(mut v, "calibrate", "Calibrar hoja de impresión", Msg.Calibrate, p)
+        }
+    })
+}
+
+fn draw_picker(s: AppState, mut v: ui.View<Msg>, p: Pal) {
+    let scrim_alpha: f32 = if s.light { 0.35 } else { 0.62 }
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, scrim_alpha)) })
+    v.stack("picker-modal", ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
+        v.col("picker-center", ui.Box.fill()) { mut v =>
+            v.spacer("top", .Fixed { pt: 0.0 }, .Fill)
+            v.row("picker-middle", ui.Box { h: .Hug, justify: .Center }) { mut v =>
+                let panel_st = v.style(ui.Style {
+                    overlay: true
+                    blocks_input: true
+                    bg: .Some(p.surface)
+                    border_w: 1.0
+                    border: .Some(p.line_strong)
+                    radius: 16.0
+                    corners: .Rounded
+                    pad: ui.Insets.all(20.0)
+                    shadow_blur: 30.0
+                    shadow_dy: 14.0
+                    shadow_alpha: 0.3
+                })
+                v.col("picker-panel", ui.Box { w: .Fixed { pt: 760.0 }, h: .Fixed { pt: 560.0 }, gap: 10.0, style: panel_st }) { mut v =>
+                    v.row("picker-head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        let t = section_title(mut v, "t", "Elegir imágenes", p)
+                        v.text("picker-title", "Elegir imágenes", t)
+                        v.space()
+                        subtle_btn(mut v, "picker-up", "Subir", Msg.EnterDir(parent_dir(s.picker_dir)), p)
+                        primary_small_btn(mut v, "picker-close", "Listo", Msg.ClosePicker, p, 1u8)
+                    }
+                    let path_st = v.style(ui.Style { font: mono(10.5), color: .Some(p.muted) })
+                    v.text("picker-dir", s.picker_dir, path_st)
+                    let dline = v.style(ui.Style { bg: .Some(p.line) })
+                    v.rect("picker-div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: dline })
+                    if !s.picker_note.is_empty() {
+                        let ns = v.style(ui.Style { font: sans(11.5, ui.FACE_MEDIUM), color: .Some(p.accent) })
+                        v.text("picker-note", s.picker_note, ns)
+                    }
+                    v.scroll("picker-list", ui.Box { h: .Fill, w: .Fill, gap: 3.0 }) { mut v =>
+                        if s.picker_entries.len() == 0 {
+                            let es = v.style(ui.Style { font: sans(12.5, ui.FACE_REGULAR), color: .Some(p.muted) })
+                            v.text("picker-empty", "No hay carpetas ni imágenes JPG/PNG/WebP en este directorio.", es)
+                        }
+                        for i in 0..s.picker_entries.len() {
+                            let entry = s.picker_entries[i]
+                            let kind_label = if entry.is_dir {
+                                "CARPETA"
+                            } else {
+                                let already = s.sources.find { src => src.path == entry.path } is .Some(_)
+                                if already { "AÑADIDA" } else { "IMAGEN" }
+                            }
+                            let id = v.scope_id().child("entry_${i}")
+                            let row_st = v.style(ui.Style {
+                                pad: ui.Insets.xy(10.0, 6.0)
+                                radius: 8.0
+                                corners: .Rounded
+                                bg: .Some(ui.Color.clear())
+                                hover_bg: .Some(p.surface_soft)
+                                pressed_bg: .Some(p.accent_soft)
+                                color: .Some(p.ink)
+                                focus_for: id
+                            })
+                            v.row_ix(i, ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: 10.0, style: row_st }) { mut v =>
+                                let tag_st = v.style(ui.Style { font: mono(9.0), color: .Some(if entry.is_dir { p.accent } else { p.muted }) })
+                                let name_st = v.style(ui.Style { font: sans(12.5, if entry.is_dir { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }), color: .Some(p.ink) })
+                                v.text("tag", kind_label, tag_st)
+                                v.text("name", entry.name, name_st)
+                            }
+                            let msg = if entry.is_dir { Msg.EnterDir(entry.path.clone()) } else { Msg.PickFile(entry.path.clone()) }
+                            v.on_click(move msg)
+                        }
+                    }
+                    let hint_st = v.style(ui.Style { font: sans(11.0, ui.FACE_REGULAR), color: .Some(p.muted) })
+                    v.text("picker-hint", "Pulsa una imagen para añadirla (puedes añadir varias) y luego pulsa Listo.", hint_st)
+                }
+            }
+            v.spacer("bottom", .Fixed { pt: 0.0 }, .Fill)
+        }
+    }
+}
+
+fn menu_box_style(mut v: ui.View<Msg>, p: Pal) -> ui.StyleId {
+    v.style(ui.Style {
+        radius: 10.0
+        corners: .Rounded
+        bg: .Some(p.surface)
+        border_w: 1.0
+        border: .Some(p.line_strong)
+        pad: ui.Insets.all(4.0)
+        shadow_blur: 20.0
+        shadow_dy: 7.0
+        shadow_alpha: 0.24
+        overlay: true
+        blocks_input: true
+    })
+}
+
+fn menu_option_style(mut v: ui.View<Msg>, key: str, selected: bool, p: Pal) -> ui.StyleId {
+    let oid = v.scope_id().child(key)
+    v.style(ui.Style {
+        radius: 7.0
+        corners: .Rounded
+        bg: .Some(if selected { p.accent_soft } else { ui.Color.clear() })
+        hover_bg: .Some(p.accent_soft)
+        pressed_bg: .Some(p.accent_soft)
+        color: .Some(if selected { p.accent } else { p.ink })
+        font: sans(12.0, if selected { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+        pad: ui.Insets.xy(10.0, 6.0)
+        focus_for: oid
+    })
+}
+
+fn draw_size_menu(s: AppState, mut v: ui.View<Msg>, p: Pal) {
+    let menu_st = menu_box_style(mut v, p)
+    v.col("size-menu-anchor", ui.Box {
+        w: .Fill
+        h: .Fill
+        align: .End
+        justify: .Start
+        pad: ui.Insets { left: 0.0, top: 268.0, right: 44.0, bottom: 0.0 }
+    }) { mut v =>
+        v.col("size-menu", ui.Box { w: .Fixed { pt: 420.0 }, h: .Hug, gap: 2.0, style: menu_st }) { mut v =>
+            for i in 0..PAGE_OPTIONS.len() {
+                let is_sel = i == s.pages - 1
+                let ost = menu_option_style(mut v, "size_opt_${i}", is_sel, p)
+                v.button_box("size_opt_${i}", PAGE_OPTIONS[i], .Fill, .Fixed { pt: 31.0 }, ost, Msg.SetPages(i + 1))
+            }
+        }
+    }
+}
+
+fn draw_paper_menu(s: AppState, mut v: ui.View<Msg>, p: Pal) {
+    let menu_st = menu_box_style(mut v, p)
+    v.col("paper-menu-anchor", ui.Box {
+        w: .Fill
+        h: .Fill
+        align: .End
+        justify: .Start
+        pad: ui.Insets { left: 0.0, top: 344.0, right: 44.0, bottom: 0.0 }
+    }) { mut v =>
+        v.col("paper-menu", ui.Box { w: .Fixed { pt: 200.0 }, h: .Hug, gap: 2.0, style: menu_st }) { mut v =>
+            for i in 0..PAPER_LABELS.len() {
+                let is_sel = i == paper_index(s.paper)
+                let ost = menu_option_style(mut v, "paper_opt_${i}", is_sel, p)
+                v.button_box("paper_opt_${i}", PAPER_LABELS[i], .Fill, .Fixed { pt: 30.0 }, ost, Msg.SetPaper(PAPER_VALUES[i]))
+            }
+        }
+    }
+}
+
+fn draw_dpi_menu(s: AppState, mut v: ui.View<Msg>, p: Pal) {
+    let menu_st = menu_box_style(mut v, p)
+    v.col("dpi-menu-anchor", ui.Box {
+        w: .Fill
+        h: .Fill
+        align: .End
+        justify: .Start
+        pad: ui.Insets { left: 0.0, top: 615.0, right: 44.0, bottom: 0.0 }
+    }) { mut v =>
+        v.col("dpi-menu", ui.Box { w: .Fixed { pt: 420.0 }, h: .Hug, gap: 2.0, style: menu_st }) { mut v =>
+            for i in 0..DPI_LABELS.len() {
+                let is_sel = i == dpi_index(s.dpi)
+                let ost = menu_option_style(mut v, "dpi_opt_${i}", is_sel, p)
+                v.button_box("dpi_opt_${i}", DPI_LABELS[i], .Fill, .Fixed { pt: 31.0 }, ost, Msg.SetDpi(DPI_VALUES[i]))
+            }
+        }
+    }
+}
+
+fn draw_app(s: AppState, mut v: ui.View<Msg>) {
+    let p = app_palette(s.light)
+    let root_st = v.style(ui.Style { bg: .Some(p.bg), pad: ui.Insets { left: 24.0, top: 18.0, right: 24.0, bottom: 20.0 } })
+    v.stack("app-root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("app-col", ui.Box { w: .Fill, h: .Fill, gap: 18.0, style: root_st }) { mut v =>
+            draw_header(s, mut v, p)
+            v.row("body", ui.Box { w: .Fill, h: .Fill, gap: 22.0 }) { mut v =>
+                draw_preview_panel(s, mut v, p)
+                draw_options_panel(s, mut v, p)
+            }
+        }
+        if s.size_menu_open {
+            draw_size_menu(s, mut v, p)
+        }
+        if s.paper_menu_open {
+            draw_paper_menu(s, mut v, p)
+        }
+        if s.dpi_menu_open {
+            draw_dpi_menu(s, mut v, p)
+        }
+        if s.picker_open {
+            draw_picker(s, mut v, p)
+        }
+    }
+}
+
+// ---------------- Update ----------------
+
+fn update_app(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    let keep_menu = msg is .ToggleSizeMenu || msg is .TogglePaperMenu || msg is .ToggleDpiMenu || msg is .Poll
+    if !keep_menu {
+        s.size_menu_open = false
+        s.paper_menu_open = false
+        s.dpi_menu_open = false
+    }
+    match move msg {
+        .Poll => (),
+        .AddImage => {
+            s.pending_file_dialog = true
+        },
+        .ClosePicker => {
+            s.picker_open = false
+            s.picker_note = ""
+        },
+        .EnterDir(path) => {
+            s.picker_dir = path.clone()
+            s.picker_note = ""
+            s.pending_list = .Some(path)
+        },
+        .PickFile(path) => {
+            s.pending_add.push(path.clone())
+            s.picker_note = "Añadiendo ${stem(path)}…"
+        },
+        .SelectSource(i) => {
+            if i < s.sources.len() { s.selected = i }
+        },
+        .RemoveSource(i) => {
+            if i < s.sources.len() {
+                if s.sources.len() > 0 {
+                    s.sources.swap(i, s.sources.len() - 1)
+                    let _removed = s.sources.pop() catch { NotFound { .. } => return }
+                }
+                if s.selected >= s.sources.len() && s.sources.len() > 0 { s.selected = s.sources.len() - 1 }
+                if s.sources.len() == 0 { s.selected = 0 }
+                s.last_result = .None
+            }
+        },
+        .SetDimMode(i) => { s.dim_mode = if i == 0 { 0 } else { 1 }; s.last_result = .None },
+        .ToggleSizeMenu => { s.paper_menu_open = false; s.dpi_menu_open = false; s.size_menu_open = !s.size_menu_open },
+        .SetPages(v) => { s.pages = std.num.max<u64>(1, std.num.min<u64>(10, v)); s.size_menu_open = false; s.last_result = .None },
+        .TogglePaperMenu => { s.size_menu_open = false; s.dpi_menu_open = false; s.paper_menu_open = !s.paper_menu_open },
+        .ToggleDpiMenu => { s.size_menu_open = false; s.paper_menu_open = false; s.dpi_menu_open = !s.dpi_menu_open },
+        .SetPaper(p) => { s.paper = p; s.paper_menu_open = false; s.last_result = .None },
+        .SetOrientation(o) => { s.orientation = o; s.last_result = .None },
+        .SetColor(c) => { s.color_mode = c; s.last_result = .None },
+        .SetMargin(v) => { s.margin = v; s.last_result = .None },
+        .SetOverlap(v) => { s.overlap = v; s.last_result = .None },
+        .SetDpi(d) => { s.dpi = d; s.dpi_menu_open = false; s.last_result = .None },
+        .ToggleMarks => { s.marks = !s.marks; s.last_result = .None },
+        .ToggleLabels => { s.labels = !s.labels; s.last_result = .None },
+        .ToggleGuide => { s.guide = !s.guide; s.last_result = .None },
+        .ToggleSeparate => { s.separate = !s.separate; s.last_result = .None },
+        .Generate => {
+            if s.sources.len() > 0 && !s.generating {
+                s.error_msg = ""
+                s.status_msg = "Generando PDF… puede tardar unos segundos."
+                s.generating = true
+                s.pending_generate = true
+                s.last_result = .None
+            }
+        },
+        .Calibrate => {
+            s.error_msg = ""
+            s.status_msg = "Generando hoja de calibración…"
+            s.pending_calibrate = true
+        },
+        .OpenPath(path) => { s.pending_open = .Some(path) },
+        .ToggleTheme => { s.light = !s.light },
+        .Quit => { cmds.quit() },
+    }
+}
+
+// ---------------- Side effects / loop ----------------
+
+fn parse_chooser_paths(stdout: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for line in std.text.split(stdout, "\n") {
+        let p = line.trim()
+        if !p.is_empty() { out.push(p.clone()) }
+    }
+    out
+}
+
+fn pick_files_system(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: AppState) needs {
+    std.sys.Fs, std.sys.Process, ui.WindowHost,
+} {
+    let cmd = std.sys.command("zenity")
+    cmd.args.push("--file-selection")
+    cmd.args.push("--multiple")
+    cmd.args.push("--separator=\n")
+    cmd.args.push("--title=PosterMaker — Elegir imágenes")
+    cmd.args.push("--file-filter=Imágenes | *.jpg *.jpeg *.png *.webp")
+    cmd.args.push("--file-filter=Todos | *")
+    let output = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => {
+            // Sin zenity: usar el explorador integrado como alternativa.
+            s.picker_open = true
+            s.picker_note = "Selector del sistema no disponible; usando explorador integrado."
+            if s.picker_dir.is_empty() { s.picker_dir = "." }
+            s.pending_list = .Some(s.picker_dir.clone())
+            return
+        },
+        std.sys.Nonzero { .. } => return,
+    }
+    for path in parse_chooser_paths(output.stdout) {
+        add_image_source(mut r, mut s, path)
+    }
+}
+
+fn list_directory(dir: str) -> Result<Vec<PickerEntry>, str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return .Err("No se pudo abrir la carpeta: $dir"),
+    }
+    let dirs: Vec<PickerEntry> = Vec.new()
+    let files: Vec<PickerEntry> = Vec.new()
+    let total: u64 = 0
+    for e in move entries {
+        if total >= 400 { break }
+        let full = std.path.join(dir, e.name.clone())
+        if e.kind is .Dir {
+            dirs.push(PickerEntry { name: e.name.clone(), path: full, is_dir: true })
+            total += 1
+        } else if e.kind is .File || e.kind is .Symlink {
+            if is_image_name(e.name) {
+                files.push(PickerEntry { name: e.name.clone(), path: full, is_dir: false })
+                total += 1
+            }
+        }
+    }
+    let out: Vec<PickerEntry> = Vec.with_capacity(dirs.len() + files.len())
+    for d in move dirs { out.push(d) }
+    for f in move files { out.push(f) }
+    .Ok(out)
+}
+
+fn add_image_source(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: AppState, path: str) needs { std.sys.Fs, ui.WindowHost } {
+    let bytes = match read_file(path) {
+        .Ok(b) => b,
+        .Err(e) => { s.error_msg = e; s.picker_note = ""; return },
+    }
+    let img = match postermaker.decode_image(bytes) {
+        .Ok(i) => i,
+        .Err(e) => { s.error_msg = e; s.picker_note = ""; return },
+    }
+    let ow = img.w.to_u64()
+    let oh = img.h.to_u64()
+    let max_w = 900.0
+    let max_h = 620.0
+    let scale = std.f64.min(1.0, std.f64.min(max_w / ow.to_f64(), max_h / oh.to_f64()))
+    let tw = std.num.max<u64>(1, std.f64.round(ow.to_f64() * scale).to_u64())
+    let th = std.num.max<u64>(1, std.f64.round(oh.to_f64() * scale).to_u64())
+    let thumb = if tw == ow && th == oh {
+        img
+    } else {
+        image.resample(img, tw.to_u32(), th.to_u32(), .Lanczos) catch {
+            image.Error.Malformed => { s.error_msg = "No se pudo preparar la miniatura."; s.picker_note = ""; return },
+            image.Error.Unsupported => { s.error_msg = "No se pudo preparar la miniatura."; s.picker_note = ""; return },
+            image.Error.PixelLimit { .. } => { s.error_msg = "No se pudo preparar la miniatura."; s.picker_note = ""; return },
+        }
+    }
+    let square_img = match postermaker.center_crop_to_aspect(img, 1.0) {
+        .Ok(sq) => sq,
+        .Err(_) => {
+            s.error_msg = "No se pudo preparar la miniatura."
+            s.picker_note = ""
+            return
+        },
+    }
+    let sq_thumb = image.resample(square_img, 128u32, 128u32, .Lanczos) catch {
+        image.Error.Malformed => return,
+        image.Error.Unsupported => return,
+        image.Error.PixelLimit { .. } => return,
+    }
+    let uploaded = ui.ImageId.none()
+    let thumb_uploaded = ui.ImageId.none()
+    let ok = r.with_window(ui.app.MAIN, |mut sh| {
+        uploaded = sh.upload_image(thumb.pixels.view_of(), tw, th)
+        thumb_uploaded = sh.upload_image(sq_thumb.pixels.view_of(), 128u64, 128u64)
+    })
+    if !ok || uploaded.is_none() || thumb_uploaded.is_none() {
+        s.error_msg = "No se pudo mostrar la imagen en la ventana."
+        s.picker_note = ""
+        return
+    }
+    let item = SourceItem { name: stem(path), path: path.clone(), w: ow, h: oh, image_id: uploaded, thumb_id: thumb_uploaded }
+    s.sources.push(item)
+    s.selected = s.sources.len() - 1
+    s.error_msg = ""
+    s.picker_note = ""
+    s.last_result = .None
+    let _ = r.invalidate(ui.app.MAIN)
+}
+
+fn generate_now(mut s: AppState) needs { std.sys.Fs } {
+    let opts = options_from_state(s)
+    let out_dir = s.output_dir.clone()
+    std.sys.Fs.make_dir_all(out_dir) catch {
+        std.sys.IoError { .. } => {
+            s.error_msg = "No se pudo crear el directorio de salida: $out_dir"
+            s.generating = false
+            s.status_msg = ""
+            return
+        },
+    }
+    if s.sources.len() == 1 {
+        let src = s.sources[0]
+        let bytes = match read_file(src.path) {
+            .Ok(b) => b,
+            .Err(e) => { s.error_msg = e; s.generating = false; s.status_msg = ""; return },
+        }
+        let res = match postermaker.generate_poster_bytes(bytes, opts, false) {
+            .Ok(r) => r,
+            .Err(e) => { s.error_msg = e; s.generating = false; s.status_msg = ""; return },
+        }
+        let g = res.grid
+        let name = "poster_${g.pages_wide}x${g.pages_high}_${g.paper.key()}_${g.orientation.key()}.pdf"
+        let path = std.path.join(out_dir, name)
+        let size = res.pdf_bytes.len()
+        match write_file(path, res.pdf_bytes) {
+            .Ok(_) => (),
+            .Err(e) => { s.error_msg = e; s.generating = false; s.status_msg = ""; return },
+        }
+        let dims = "${postermaker.fmt_dec(g.poster_width_cm(), 1)} × ${postermaker.fmt_dec(g.poster_height_cm(), 1)} cm"
+        s.last_result = .Some(ResultInfo {
+            title: "PDF listo",
+            detail: "$dims · ${g.pages_wide}×${g.pages_high} hojas (${g.total_pages()})",
+            path,
+            folder: out_dir,
+            size: human_size(size),
+        })
+    } else {
+        let inputs: Vec<postermaker.NamedImage> = Vec.with_capacity(s.sources.len())
+        for src in s.sources {
+            let bytes = match read_file(src.path) {
+                .Ok(b) => b,
+                .Err(e) => { s.error_msg = e; s.generating = false; s.status_msg = ""; return },
+            }
+            inputs.push(postermaker.NamedImage { name: src.name.clone(), bytes })
+        }
+        let batch = match postermaker.generate_batch(inputs, opts, s.separate, false) {
+            .Ok(b) => b,
+            .Err(e) => { s.error_msg = e; s.generating = false; s.status_msg = ""; return },
+        }
+        let count = batch.items.len()
+        let path: str = ""
+        let size: u64 = 0
+        if s.separate {
+            if batch.separate_zip is .Some(zbytes) {
+                path = std.path.join(out_dir, "posters_separados_${count}_imagenes.zip")
+                size = zbytes.len()
+                match write_file(path.clone(), zbytes) {
+                    .Ok(_) => (),
+                    .Err(e) => { s.error_msg = e; s.generating = false; s.status_msg = ""; return },
+                }
+            } else {
+                s.error_msg = "No se pudo crear el ZIP de pósteres."
+                s.generating = false
+                s.status_msg = ""
+                return
+            }
+        } else if batch.combined_pdf is .Some(pdf) {
+            path = std.path.join(out_dir, "posters_combinados_${count}_imagenes.pdf")
+            size = pdf.len()
+            match write_file(path.clone(), pdf) {
+                .Ok(_) => (),
+                .Err(e) => { s.error_msg = e; s.generating = false; s.status_msg = ""; return },
+            }
+        }
+        s.last_result = .Some(ResultInfo {
+            title: if s.separate { "ZIP de pósteres listo" } else { "PDF combinado listo" },
+            detail: "$count pósteres · ${batch.total_pages} páginas totales",
+            path,
+            folder: out_dir,
+            size: human_size(size),
+        })
+    }
+    s.generating = false
+    s.status_msg = ""
+    s.error_msg = ""
+}
+
+fn calibrate_now(mut s: AppState) needs { std.sys.Fs } {
+    let out_dir = s.output_dir.clone()
+    let pdf = match postermaker.calibration_pdf(s.paper) {
+        .Ok(p) => p,
+        .Err(e) => { s.error_msg = e; s.status_msg = ""; return },
+    }
+    let path = std.path.join(out_dir, "calibracion-${s.paper.key()}.pdf")
+    let size = pdf.len()
+    match write_file(path.clone(), pdf) {
+        .Ok(_) => (),
+        .Err(e) => { s.error_msg = e; s.status_msg = ""; return },
+    }
+    s.last_result = .Some(ResultInfo {
+        title: "Hoja de calibración lista",
+        detail: "Imprime al 100 % para medir el margen de tu impresora",
+        path,
+        folder: out_dir,
+        size: human_size(size),
+    })
+    s.status_msg = ""
+    s.error_msg = ""
+}
+
+fn open_with_system(path: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("xdg-open")
+    cmd.args.push(path.clone())
+    let _out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return,
+        std.sys.Nonzero { .. } => return,
+    }
+}
+
+fn process_pending(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: AppState) needs {
+    std.sys.Fs, std.sys.Process, ui.WindowHost,
+} {
+    let changed = false
+    if s.pending_file_dialog {
+        s.pending_file_dialog = false
+        pick_files_system(mut r, mut s)
+        changed = true
+    }
+    if s.pending_list is .Some(_) {
+        let dir_opt = s.pending_list.clone()
+        s.pending_list = .None
+        if dir_opt is .Some(dir) {
+            match list_directory(dir) {
+                .Ok(entries) => {
+                    s.picker_entries = entries
+                    s.picker_note = ""
+                },
+                .Err(e) => {
+                    s.picker_entries = []
+                    s.error_msg = e
+                },
+            }
+        }
+        changed = true
+    }
+    if s.pending_add.len() > 0 {
+        let paths = std.mem.replace(mut s.pending_add, Vec.new<str>())
+        for path in paths {
+            add_image_source(mut r, mut s, path)
+        }
+        changed = true
+    }
+    if s.pending_generate {
+        s.pending_generate = false
+        generate_now(mut s)
+        changed = true
+    }
+    if s.pending_calibrate {
+        s.pending_calibrate = false
+        calibrate_now(mut s)
+        changed = true
+    }
+    if s.pending_open is .Some(_) {
+        let open_opt = s.pending_open.clone()
+        s.pending_open = .None
+        if open_opt is .Some(path) {
+            open_with_system(path)
+        }
+        changed = true
+    }
+    if changed { let _ = r.invalidate(ui.app.MAIN) }
+}
+
+fn shell_pass(s: AppState, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    let th: ui.tokens.Theme = theme_mode(s)
+    sh.window_with(ui.app.MAIN, "PosterMaker — Blood", ui.app.WindowSpec {
+        theme: th
+        kind: .Standard {
+            initial_size: ui.Size { w: WIN_W, h: WIN_H }
+            min: .Some(ui.Size { w: 940.0, h: 660.0 })
+        }
+    })
+    sh.every("poll", std.time.millis(80), Msg.Poll)
+}
+
+fn app_update(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    update_app(mut s, move msg, mut cmds)
+}
+
+fn app_draw(_w: ui.app.Main, s: AppState, mut v: ui.View<Msg>) {
+    draw_app(s, mut v)
+}
+
+fn run_headless_screenshot(out_path: str, move init_paths: Vec<str>, open_picker: bool, open_size_menu: bool, open_paper_menu: bool, open_dpi_menu: bool, start_light: bool, auto_generate: bool) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost,
+} {
+    let state = AppState {}
+    state.light = start_light
+    state.output_dir = output_directory()
+    state.picker_dir = default_dir()
+    state.pending_add = init_paths
+    if open_picker {
+        state.picker_open = true
+        state.pending_list = .Some(state.picker_dir.clone())
+    }
+    if open_size_menu { state.size_menu_open = true }
+    if open_paper_menu { state.paper_menu_open = true }
+    if open_dpi_menu { state.dpi_menu_open = true }
+    let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(ui.BackingScale.Retina2x)
+    defer r.close()
+    r.font(HEAD_FACE, "Noto Serif", 0u8)
+    // Primer turno: abre la ventana headless y dibuja el estado inicial.
+    let alive = r.next(mut state, shell_pass, app_draw, app_update)
+    if !alive { return 2 }
+    process_pending(mut r, mut state)
+    if auto_generate && state.sources.len() > 0 {
+        generate_now(mut state)
+    }
+    let _ = r.invalidate(ui.app.MAIN)
+    // Segundo turno: dibuja con la imagen ya subida y procesa el tick del temporizador.
+    let _ = r.next(mut state, shell_pass, app_draw, app_update)
+    let ok = false
+    let _ = r.with_window(ui.app.MAIN, |mut sh| {
+        ok = sh.screenshot(out_path)
+    })
+    r.request_quit()
+    if ok { 0 } else { 1 }
+}
+
+fn run_gui() -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, ui.WindowHost,
+} {
+    let state = AppState {}
+    state.output_dir = output_directory()
+    state.picker_dir = default_dir()
+
+    let raw_args = std.os.args()
+    let screenshot_path = ""
+    let open_picker = false
+    let open_size_menu = false
+    let open_paper_menu = false
+    let open_dpi_menu = false
+    let start_light = true
+    let auto_generate = false
+    let init_paths: Vec<str> = Vec.new()
+    let arg_i: u64 = 0
+    while arg_i < raw_args.len() {
+        let a = raw_args[arg_i]
+        if a == "--help" || a == "-h" {
+            std.sys.Stdio.write_out("PosterMaker GUI nativo (Blood)\nUSO: postermaker-gui [IMAGEN...]\n  --screenshot ARCHIVO.png   Renderiza una captura headless\n") ?? ()
+            return 0
+        } else if a == "--screenshot" && arg_i + 1 < raw_args.len() {
+            screenshot_path = raw_args[arg_i + 1].clone()
+            arg_i += 1
+        } else if a == "--open-picker" {
+            open_picker = true
+        } else if a == "--open-size-menu" {
+            open_size_menu = true
+        } else if a == "--open-paper-menu" {
+            open_paper_menu = true
+        } else if a == "--open-dpi-menu" {
+            open_dpi_menu = true
+        } else if a == "--light" {
+            start_light = true
+        } else if a == "--dark" {
+            start_light = false
+        } else if a == "--auto-generate" {
+            auto_generate = true
+        } else if !a.starts_with("-") {
+            init_paths.push(a.clone())
+        }
+        arg_i += 1
+    }
+    if !screenshot_path.is_empty() {
+        return run_headless_screenshot(screenshot_path, move init_paths, open_picker, open_size_menu, open_paper_menu, open_dpi_menu, start_light, auto_generate)
+    }
+    state.pending_add = init_paths
+    state.light = start_light
+
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    r.font(HEAD_FACE, "Noto Serif", 0u8)
+
+    let alive = true
+    while alive {
+        alive = r.next(mut state, shell_pass, app_draw, app_update)
+        if !alive { break }
+        process_pending(mut r, mut state)
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        run_gui()
+    }
+}
