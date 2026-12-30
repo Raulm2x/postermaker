@@ -1,0 +1,11 @@
+Package {
+    name: "postermaker_blood"
+    version: "0.1.0"
+    entry: "postermaker.main"
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+    deps: [Dep { name: "image", source: .Blood }, Dep { name: "zip", source: .Blood }, Dep { name: "pdf", source: .Blood }, Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }, Dep { name: "ui.app", source: .Path { path: "vendor/ui.app" }, allow_ffi: true }, Dep { name: "ui", source: .Path { path: "vendor/ui" }, allow_ffi: true }, Dep { name: "ui.tokens", source: .Path { path: "vendor/ui-tokens" } }]
+}
