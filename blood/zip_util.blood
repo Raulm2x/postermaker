@@ -1,0 +1,36 @@
+/// Empaquetado ZIP de hojas y PDFs (puerto de postermaker/web/jobs.py y cli.py).
+namespace postermaker
+
+pub struct ZipEntry {
+    pub name: str
+    pub data: Vec<u8>
+}
+
+/// Crea un ZIP DEFLATE determinista con las entradas indicadas.
+pub fn zip_entries(entries: Vec<ZipEntry>) -> Result<Vec<u8>, str> {
+    let archive = zip.Archive.new()
+    for entry in entries {
+        archive.put(entry.name, entry.data, .Deflated) catch {
+            _ => return .Err("No se pudo crear el archivo ZIP."),
+        }
+    }
+    .Ok(zip.Archive.to_bytes(archive))
+}
+
+pub fn tiles_zip(move pages: Vec<RenderedPage>, instructions: str) -> Result<Vec<u8>, str> {
+    let entries: Vec<ZipEntry> = Vec.with_capacity(pages.len() + 1)
+    let idx: u64 = 0
+    for page in move pages {
+        if page.is_guide {
+            entries.push(ZipEntry { name: "page_000_guide.jpg", data: page.jpeg })
+        } else {
+            idx += 1
+            let s = "page_"
+            std.text.push_u64_pad_start(mut s, idx, 3, std.text.Char(48))
+            s.push(".jpg")
+            entries.push(ZipEntry { name: s, data: page.jpeg })
+        }
+    }
+    entries.push(ZipEntry { name: "INSTRUCCIONES_MONTAJE.txt", data: std.bytes.of_str(instructions) })
+    zip_entries(entries)
+}

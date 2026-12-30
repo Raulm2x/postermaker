@@ -1,0 +1,125 @@
+/// Tamaños de papel, orientaciones y márgenes (puerto Blood de postermaker/paper.py).
+namespace postermaker
+
+pub const MM_PER_INCH: f64 = 25.4
+pub const PT_PER_INCH: f64 = 72.0
+
+@derive(Copy, Eq, Show)
+pub enum Paper {
+    Letter
+    A4
+    A3
+    A5
+    Legal
+    Tabloid
+}
+
+@derive(Copy, Eq, Show)
+pub enum Orientation { Portrait, Landscape }
+
+@derive(Copy, Show)
+pub struct Margins {
+    pub top: f64 = 0.0
+    pub right: f64 = 0.0
+    pub bottom: f64 = 0.0
+    pub left: f64 = 0.0
+}
+
+pub fn Margins.uniform(mm: f64) -> Margins {
+    Margins { top: mm, right: mm, bottom: mm, left: mm }
+}
+
+pub fn Margins.horizontal(m: Margins) -> f64 { m.left + m.right }
+pub fn Margins.vertical(m: Margins) -> f64 { m.top + m.bottom }
+
+pub fn Margins.validate(m: Margins) -> Option<str> {
+    if !std.f64.is_finite(m.top) || m.top < 0.0 { return .Some("El margen top debe ser un número finito y no negativo.") }
+    if !std.f64.is_finite(m.right) || m.right < 0.0 { return .Some("El margen right debe ser un número finito y no negativo.") }
+    if !std.f64.is_finite(m.bottom) || m.bottom < 0.0 { return .Some("El margen bottom debe ser un número finito y no negativo.") }
+    if !std.f64.is_finite(m.left) || m.left < 0.0 { return .Some("El margen left debe ser un número finito y no negativo.") }
+    .None
+}
+
+pub fn Paper.key(p: Paper) -> str {
+    match p {
+        .Letter => "letter",
+        .A4 => "a4",
+        .A3 => "a3",
+        .A5 => "a5",
+        .Legal => "legal",
+        .Tabloid => "tabloid",
+    }
+}
+
+pub fn Paper.name(p: Paper) -> str {
+    match p {
+        .Letter => "Carta",
+        .A4 => "A4",
+        .A3 => "A3",
+        .A5 => "A5",
+        .Legal => "Oficio",
+        .Tabloid => "Tabloide",
+    }
+}
+
+/// Ancho y alto en milímetros en orientación vertical.
+pub fn Paper.size_mm(p: Paper) -> (f64, f64) {
+    match p {
+        .Letter => (215.9, 279.4),
+        .A4 => (210.0, 297.0),
+        .A3 => (297.0, 420.0),
+        .A5 => (148.0, 210.0),
+        .Legal => (215.9, 355.6),
+        .Tabloid => (279.4, 431.8),
+    }
+}
+
+/// Devuelve el papel indicado por su clave o alias en español.
+pub fn parse_paper(raw: str) -> Option<Paper> {
+    let key = std.text.ascii_lower_str(raw.trim())
+    if key == "letter" || key == "carta" { return .Some(.Letter) }
+    if key == "a4" { return .Some(.A4) }
+    if key == "a3" { return .Some(.A3) }
+    if key == "a5" { return .Some(.A5) }
+    if key == "legal" || key == "oficio" { return .Some(.Legal) }
+    if key == "tabloid" || key == "tabloide" || key == "doble-carta" || key == "doble_carta" || key == "doblecarta" {
+        return .Some(.Tabloid)
+    }
+    .None
+}
+
+pub fn paper_names() -> str {
+    "a3, a4, a5, letter, legal, tabloid (alias: carta, oficio, tabloide)"
+}
+
+pub fn parse_orientation(raw: str) -> Option<Orientation> {
+    let key = std.text.ascii_lower_str(raw.trim())
+    if key == "portrait" { return .Some(.Portrait) }
+    if key == "landscape" { return .Some(.Landscape) }
+    .None
+}
+
+pub fn Orientation.key(o: Orientation) -> str {
+    match o { .Portrait => "portrait", .Landscape => "landscape" }
+}
+
+pub fn Orientation.label(o: Orientation) -> str {
+    match o { .Portrait => "vertical", .Landscape => "horizontal" }
+}
+
+/// Ancho y alto de una hoja en milímetros, ya orientada.
+pub fn page_size_mm(p: Paper, o: Orientation) -> (f64, f64) {
+    let (w, h) = p.size_mm()
+    match o {
+        .Portrait => (w, h),
+        .Landscape => (h, w),
+    }
+}
+
+pub fn page_label(p: Paper, o: Orientation) -> str {
+    let s = ""
+    s.push(p.name())
+    s.push(" ")
+    s.push(o.label())
+    s
+}

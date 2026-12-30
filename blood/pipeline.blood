@@ -1,0 +1,186 @@
+/// Flujo completo: imagen -> hojas -> PDF (puerto de postermaker/pipeline.py).
+namespace postermaker
+
+@derive(Copy)
+pub struct GenerateOptions {
+    pub pages_wide: u64 = 3
+    pub pages_high: u64 = 0
+    pub paper: Paper = .Letter
+    pub orientation: Orientation = .Portrait
+    pub margins: Margins = Margins { top: 3.0, right: 3.0, bottom: 3.0, left: 3.0 }
+    pub dpi: u64 = 300
+    pub overlap_mm: f64 = 0.0
+    pub marks: bool = false
+    pub labels: bool = false
+    pub color_mode: ColorMode = .Color
+    pub assembly_guide: bool = false
+    pub jpeg_quality: u64 = 92
+}
+
+pub struct PosterResult {
+    pub grid: Grid
+    pub pdf_bytes: Vec<u8>
+    pub effective_dpi: f64
+    pub render_dpi: f64
+    pub pages: Vec<RenderedPage>
+    pub preview_png: Option<Vec<u8>>
+}
+
+pub fn GenerateOptions.validate(o: GenerateOptions) -> Option<str> {
+    if o.dpi < 72 || o.dpi > 600 { return .Some("El DPI debe estar entre 72 y 600.") }
+    if o.overlap_mm < 0.0 || o.overlap_mm > 25.0 { return .Some("El solapamiento debe estar entre 0 y 25 mm.") }
+    if o.jpeg_quality < 60 || o.jpeg_quality > 100 { return .Some("La calidad JPEG debe estar entre 60 y 100.") }
+    o.margins.validate()
+}
+
+fn pdf_page_name(index: u64, guide: bool) -> str {
+    if guide {
+        return "page_000_guide.jpg"
+    }
+    let s = "page_"
+    std.text.push_u64_pad_start(mut s, index, 3, std.text.Char(48))
+    s.push(".jpg")
+    s
+}
+
+/// Genera el póster completo y devuelve el resultado en memoria.
+pub fn generate_poster_bytes(
+    bytes: [u8],
+    options: GenerateOptions,
+    preview: bool,
+) -> Result<PosterResult, str> {
+    if options.validate() is .Some(msg) { return .Err(msg) }
+    let image = decode_image(bytes)?
+    let pages_wide = if options.pages_wide == 0 && options.pages_high == 0 { 3 } else { options.pages_wide }
+    let pages_high = if pages_wide > 0 { 0 } else { options.pages_high }
+    let g = compute_grid(
+        image.w.to_u64(),
+        image.h.to_u64(),
+        pages_wide,
+        pages_high,
+        options.paper,
+        options.orientation,
+        options.margins,
+    )?
+    let prepared = prepare_source(image, g, options.color_mode)?
+    let render_opts = RenderOptions {
+        dpi: options.dpi,
+        overlap_mm: options.overlap_mm,
+        marks: options.marks,
+        labels: options.labels,
+        assembly_guide: options.assembly_guide,
+        jpeg_quality: options.jpeg_quality,
+    }
+    let render = render_pages(prepared.image, g, render_opts)?
+
+    let title = "Poster ${g.pages_wide}x${g.pages_high} ${g.paper.name()}"
+    let pdf_bytes = write_pdf_pages(render.pages, g.page_width_mm, g.page_height_mm, title)
+
+    let preview_png: Option<Vec<u8>> = if preview {
+        Option.Some(render_preview_png(prepared.image, g, 1400, 1800)?)
+    } else {
+        Option.None
+    }
+
+    .Ok(PosterResult {
+        grid: g,
+        pdf_bytes,
+        effective_dpi: prepared.effective_dpi,
+        render_dpi: render.render_dpi,
+        pages: render.pages,
+        preview_png,
+    })
+}
+
+pub struct NamedImage {
+    pub name: str
+    pub bytes: Vec<u8>
+}
+
+pub struct BatchItem {
+    pub name: str
+    pub result: PosterResult
+}
+
+pub struct BatchResult {
+    pub items: Vec<BatchItem>
+    pub combined_pdf: Option<Vec<u8>>
+    pub separate_zip: Option<Vec<u8>>
+    pub total_pages: u64
+}
+
+pub fn clean_name(raw: str, fallback_index: u64) -> str {
+    let out = ""
+    let raw_bytes = std.bytes.of_str(raw)
+    let i: u64 = 0
+    while i < raw_bytes.len() {
+        let b = raw_bytes[i]
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    if out.is_empty() {
+        let s = "img_"
+        std.text.push_u64(mut s, fallback_index)
+        return s
+    }
+    out
+}
+
+/// Procesa múltiples imágenes en lote.
+pub fn generate_batch(
+    inputs: Vec<NamedImage>,
+    options: GenerateOptions,
+    separate: bool,
+    preview_first: bool,
+) -> Result<BatchResult, str> {
+    if inputs.len() == 0 { return .Err("No se han proporcionado imágenes para procesar.") }
+    let items: Vec<BatchItem> = Vec.with_capacity(inputs.len())
+    let all_pages: Vec<RenderedPage> = Vec.new()
+    let all_grids: Vec<Grid> = Vec.with_capacity(inputs.len())
+    let idx: u64 = 0
+    for input in inputs {
+        idx += 1
+        let name = clean_name(input.name, idx)
+        let want_preview = preview_first && idx == 1
+        let res = generate_poster_bytes(input.bytes, options, want_preview)?
+        for page in res.pages {
+            all_pages.push(RenderedPage { jpeg: page.jpeg.clone(), width_px: page.width_px, height_px: page.height_px, is_guide: page.is_guide })
+        }
+        all_grids.push(res.grid)
+        items.push(BatchItem { name, result: res })
+    }
+    let total_pages = all_pages.len()
+
+    let combined_pdf: Option<Vec<u8>> = if separate {
+        .None
+    } else {
+        let first = all_grids[0]
+        let title = "Posteres combinados (${items.len()} imagenes)"
+        .Some(write_pdf_pages(all_pages, first.page_width_mm, first.page_height_mm, title))
+    }
+
+    let separate_zip: Option<Vec<u8>> = if separate {
+        let entries: Vec<ZipEntry> = Vec.with_capacity(items.len())
+        let j: u64 = 0
+        for item in items {
+            j += 1
+            let fname = "poster_"
+            std.text.push_u64_pad_start(mut fname, j, 2, std.text.Char(48))
+            fname.push("_")
+            fname.push(item.name.clone())
+            fname.push(".pdf")
+            entries.push(ZipEntry { name: fname, data: item.result.pdf_bytes.clone() })
+        }
+        .Some(zip_entries(entries)?)
+    } else {
+        .None
+    }
+
+    .Ok(BatchResult { items, combined_pdf, separate_zip, total_pages })
+}
+
+pub fn tiles_instructions(pages: u64, posters: u64) -> str {
+    "POSTERMAKER BLOOD - PIEZAS INDIVIDUALES DEL POSTER\nARCHIVOS PROCESADOS: $posters\nTOTAL DE PAGINAS: $pages\n\nINSTRUCCIONES DE IMPRESION:\n1. IMPRIME CADA ARCHIVO JPG A TAMANO REAL (100% DE ESCALA, SIN AJUSTAR A PAGINA).\n2. RECORTA LOS BORDES BLANCOS SIGUIENDO LAS MARCAS DE CORTE.\n3. ENSAMBLA LAS HOJAS DE IZQUIERDA A DERECHA Y DE ARRIBA A ABAJO.\n"
+}

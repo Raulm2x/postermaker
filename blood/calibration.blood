@@ -1,0 +1,104 @@
+/// Hoja de calibración para medir el margen no imprimible (puerto de postermaker/calibration.py).
+namespace postermaker
+
+fn cpx(mm: f64, dpi: u64) -> i64 {
+    std.f64.round(mm / MM_PER_INCH * dpi.to_f64()).to_i64()
+}
+
+fn text_scale(px_size: i64) -> u64 {
+    std.num.max<u64>(1, std.f64.round(std.num.max<i64>(8, px_size).to_f64() / 7.0).to_u64())
+}
+
+/// Genera un PDF de una página para medir la impresora.
+pub fn calibration_pdf(paper: Paper) -> Result<Vec<u8>, str> {
+    let (page_w, page_h) = page_size_mm(paper, .Portrait)
+    let dpi: u64 = 150
+    let width = std.num.max<u64>(1, cpx(page_w, dpi).to_u64())
+    let height = std.num.max<u64>(1, cpx(page_h, dpi).to_u64())
+    let page = new_canvas(width, height)
+
+    let ink_r: u8 = 28; let ink_g: u8 = 42; let ink_b: u8 = 42
+    let muted_r: u8 = 100; let muted_g: u8 = 108; let muted_b: u8 = 108
+    let accent_r: u8 = 228; let accent_g: u8 = 87; let accent_b: u8 = 46
+    let margin = cpx(18.0, dpi)
+    let x = margin
+    let mut_y = cpx(22.0, dpi)
+    let max_width = width.to_i64() - 2 * margin
+
+    let title_scale = text_scale(cpx(8.5, dpi))
+    let subtitle_scale = text_scale(cpx(4.2, dpi))
+    let body_scale = text_scale(cpx(3.8, dpi))
+    let small_scale = text_scale(cpx(3.2, dpi))
+    let ruler_scale = text_scale(cpx(3.4, dpi))
+
+    draw_text(mut page, x, mut_y, "HOJA DE CALIBRACION", title_scale, ink_r, ink_g, ink_b)
+    mut_y += cpx(13.0, dpi)
+    draw_text(mut page, x, mut_y, "IMPRESORA Y PAPEL ${paper.name()} - IMPRIME AL 100 % DE ESCALA", subtitle_scale, accent_r, accent_g, accent_b)
+    mut_y += cpx(12.0, dpi)
+
+    let steps = [
+        "1. IMPRIME ESTA PAGINA SIN AJUSTAR A LA PAGINA NI ESCALAR PARA ENCAJAR. EL PAPEL DEBE SER EL MISMO QUE USARAS PARA EL POSTER.",
+        "2. MIDE CON UNA REGLA LA LINEA DE 100 MM DE ABAJO. SI NO MIDE EXACTAMENTE 100 MM, TU IMPRESORA ESTA ESCALANDO LA IMAGEN: DESACTIVA ESA OPCION Y VUELVE A IMPRIMIR.",
+        "3. MIDE EL BORDE BLANCO QUE QUEDA EN CADA UNO DE LOS CUATRO LADOS. ESE ES EL MARGEN QUE LA IMPRESORA NO PUEDE IMPRIMIR.",
+        "4. INTRODUCE EL VALOR MAYOR COMO MARGEN DE IMPRESION EN LA APLICACION. SI TU IMPRESORA IMPRIME SIN BORDES, USA 0 MM.",
+    ]
+    for step in steps {
+        mut_y = draw_wrapped(mut page, x, mut_y, step, body_scale, max_width.to_u64(), cpx(6.2, dpi), ink_r, ink_g, ink_b)
+        mut_y += cpx(2.5, dpi)
+    }
+
+    let ruler_y = std.num.max<i64>(mut_y + cpx(6.0, dpi), cpx(118.0, dpi))
+    let ruler_x = x
+    let ruler_len = cpx(100.0, dpi)
+    draw_hline(mut page, ruler_x, ruler_x + ruler_len, ruler_y, cpx(0.35, dpi), ink_r, ink_g, ink_b)
+    let mm: u64 = 0
+    while mm <= 100 {
+        let tick = if mm % 10 == 0 { cpx(4.0, dpi) } else { cpx(2.2, dpi) }
+        let px_x = ruler_x + cpx(mm.to_f64(), dpi)
+        draw_vline(mut page, px_x, ruler_y - tick, ruler_y, std.num.max<i64>(1, cpx(0.25, dpi)), ink_r, ink_g, ink_b)
+        if mm % 20 == 0 {
+            draw_text(mut page, px_x, ruler_y + cpx(2.0, dpi), "$mm", ruler_scale, muted_r, muted_g, muted_b)
+        }
+        mm += 5
+    }
+    draw_text_centered(mut page, ruler_x + ruler_len / 2, ruler_y + cpx(10.0, dpi), "100 MM", small_scale, accent_r, accent_g, accent_b)
+
+    let ruler_y2 = ruler_y + cpx(24.0, dpi)
+    let ruler_x2 = x
+    draw_vline(mut page, ruler_x2, ruler_y2, ruler_y2 + ruler_len, cpx(0.35, dpi), ink_r, ink_g, ink_b)
+    let mm2: u64 = 0
+    while mm2 <= 100 {
+        let tick = if mm2 % 10 == 0 { cpx(4.0, dpi) } else { cpx(2.2, dpi) }
+        let py = ruler_y2 + cpx(mm2.to_f64(), dpi)
+        draw_hline(mut page, ruler_x2, ruler_x2 + tick, py, std.num.max<i64>(1, cpx(0.25, dpi)), ink_r, ink_g, ink_b)
+        if mm2 % 20 == 0 {
+            draw_text_left_middle(mut page, ruler_x2 + cpx(5.5, dpi), py, "$mm2", ruler_scale, muted_r, muted_g, muted_b)
+        }
+        mm2 += 5
+    }
+    draw_text_left_middle(mut page, ruler_x2 + cpx(15.0, dpi), ruler_y2 + ruler_len / 2, "100 MM", small_scale, accent_r, accent_g, accent_b)
+
+    let ruler_end_x = ruler_x + ruler_len
+    let grid_base_x = width.to_i64() - margin - cpx(55.0, dpi)
+    let grid_x = if grid_base_x < ruler_end_x + cpx(8.0, dpi) { x } else { grid_base_x }
+    let grid_y = if grid_base_x < ruler_end_x + cpx(8.0, dpi) { ruler_y2 + ruler_len + cpx(8.0, dpi) } else { ruler_y }
+    let cell = cpx(10.0, dpi)
+    for i in 0..6 {
+        let gx = grid_x + i.to_i64() * cell
+        draw_vline(mut page, gx, grid_y, grid_y + 5 * cell, std.num.max<i64>(1, cpx(0.2, dpi)), 220, 220, 215)
+        let gy = grid_y + i.to_i64() * cell
+        draw_hline(mut page, grid_x, grid_x + 5 * cell, gy, std.num.max<i64>(1, cpx(0.2, dpi)), 220, 220, 215)
+    }
+    draw_text(mut page, grid_x, grid_y + 5 * cell + cpx(4.0, dpi), "CUADRICULA DE 10 MM", small_scale, muted_r, muted_g, muted_b)
+
+    let note_y = height.to_i64() - cpx(34.0, dpi)
+    draw_hline(mut page, margin, width.to_i64() - margin, note_y, std.num.max<i64>(1, cpx(0.25, dpi)), 220, 220, 215)
+    let note = "EL MARGEN SE RECORTA DESPUES DE IMPRIMIR: NO FORMA PARTE DEL POSTER. SI TODAS LAS HOJAS USAN EL MISMO MARGEN, LAS PIEZAS ENCAJAN SIN LINEAS BLANCAS."
+    let _ = draw_wrapped(mut page, margin, note_y + cpx(5.0, dpi), note, small_scale, max_width.to_u64(), cpx(5.0, dpi), muted_r, muted_g, muted_b)
+
+    let jpeg = image.jpeg_encode(page, 95) catch {
+        _ => return .Err("No se pudo codificar la hoja de calibración."),
+    }
+    let pages: Vec<RenderedPage> = [RenderedPage { jpeg: move jpeg, width_px: width.to_u32(), height_px: height.to_u32(), is_guide: false }].to_vec()
+    .Ok(write_pdf_pages(pages, page_w, page_h, "PosterMaker Calibracion"))
+}
