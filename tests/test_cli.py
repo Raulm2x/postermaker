@@ -77,6 +77,7 @@ def test_cli_guide_and_skip_guide(tmp_path: Path) -> None:
 
 def test_main_entrypoint_routing(monkeypatch: pytest.MonkeyPatch) -> None:
     from postermaker import __main__ as bp_main
+    from postermaker import service
 
     web_calls: list[list[str]] = []
     cli_calls: list[list[str]] = []
@@ -85,6 +86,9 @@ def test_main_entrypoint_routing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(bp_main, "web_main", lambda args: web_calls.append(args) or 0)
     monkeypatch.setattr(bp_main, "cli_main", lambda args: cli_calls.append(args) or 0)
     monkeypatch.setattr(bp_main, "install_desktop", lambda: install_calls.append(True) or 0)
+    monkeypatch.setattr(service, "read_server_info", lambda: None)
+    monkeypatch.setattr(service, "_is_postermaker_running", lambda host, port: False)
+    monkeypatch.setattr(service, "is_systemd_user_available", lambda: False)
 
     # 1. Sin argumentos -> web con --open
     assert bp_main.main([]) == 0

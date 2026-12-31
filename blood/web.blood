@@ -1,0 +1,377 @@
+/// Servidor web local con la misma API que la versión Python (puerto Blood).
+namespace postermaker
+
+const MAX_UPLOAD_BYTES: u64 = 25 * 1024 * 1024
+
+pub fn output_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("POSTERMAKER_OUTPUT") ?? "/tmp/postermaker-blood"
+}
+
+pub fn json_response(status: u16, move body: str) -> http.Response {
+    http.Response.text(status, body).with_content_type("application/json")
+}
+
+pub fn json_error(status: u16, message: str) -> http.Response {
+    let body = "{\"error\":\"${json_escape(message)}\"}"
+    json_response(status, body)
+}
+
+pub fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s) {
+        if b == '"' { out.push_str("\\\"") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else if b >= 32 { out.push_byte(b) }
+    }
+    out.into_str() ?? ""
+}
+
+fn is_safe_token(s: str) -> bool {
+    if s.is_empty() { return false }
+    for b in std.bytes.of_str(s) {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+fn choose_static_root() -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("POSTERMAKER_STATIC") is .Some(env_root) {
+        if !env_root.trim().is_empty() { return env_root.trim().clone() }
+    }
+    for cand in ["static", "blood/static", "../postermaker/static"] {
+        let exists = std.sys.Fs.exists(cand) catch { std.sys.IoError { .. } => false }
+        if exists { return cand.clone() }
+    }
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(data_home) {
+        if !data_home.trim().is_empty() {
+            let installed = std.path.join(std.path.join(data_home.trim().clone(), "postermaker"), "static")
+            let exists = std.sys.Fs.exists(installed.clone()) catch { std.sys.IoError { .. } => false }
+            if exists { return installed }
+        }
+    }
+    let home_key = if std.os.windows() { "USERPROFILE" } else { "HOME" }
+    let home_alt = if std.os.windows() { "HOME" } else { "USERPROFILE" }
+    let maybe_home = std.sys.Env.var(home_key) ?? std.sys.Env.var(home_alt) ?? ""
+    let home = maybe_home.trim()
+    if !home.is_empty() {
+        let installed = std.path.join(std.path.join(home.clone(), ".local/share/postermaker"), "static")
+        let exists = std.sys.Fs.exists(installed.clone()) catch { std.sys.IoError { .. } => false }
+        if exists { return installed }
+    }
+    "blood/static"
+}
+
+fn attachment_header(filename: str) -> str {
+    "attachment; filename=\"$filename\""
+}
+
+fn serve_static(mut req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let root = choose_static_root()
+    let rel = if req.route_id == 0u32 {
+        "index.html"
+    } else {
+        req.param(0) ?? "index.html"
+    }
+    http.serve_file(std.path.OsPath.from_str(root), rel, req, http.FileOptions {})
+}
+
+fn handle_calibration(req: http.Request) -> http.Response {
+    let qbytes = req.query()
+    let qbytes_buf = std.bytes.Bytes.from_vec(qbytes.to_vec())
+    let q = qbytes_buf.into_str_lossy()
+    let pairs = http.Form.parse(q)
+    let raw = http.Form.get_cloned(pairs, "paper") ?? "letter"
+    let paper = parse_paper(raw) ?? return json_error(400, "El tamano de papel no es valido.")
+    let pdf = match calibration_pdf(paper) {
+        .Ok(p) => p,
+        .Err(_) => return json_error(500, "No se pudo generar la calibracion."),
+    }
+    let filename = "calibracion-${paper.key()}.pdf"
+    http.Response.bytes(200, pdf)
+        .with_content_type("application/pdf")
+        .with_header("Content-Disposition", attachment_header(filename))
+}
+
+fn handle_download(req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let id = req.param(0) ?? ""
+    if !is_safe_token(id) { return http.Response.status(404) }
+    let job_dir = std.path.join(output_dir(), id)
+    let pdf_path = std.path.join(job_dir, "poster.pdf")
+    let zip_path = std.path.join(job_dir, "posters_separados.zip")
+    let has_pdf = std.sys.Fs.exists(pdf_path) catch { std.sys.IoError { .. } => false }
+    if has_pdf {
+        let bytes = std.sys.Fs.read(pdf_path) catch { std.sys.IoError { .. } => return json_error(500, "No se pudo leer el PDF.") }
+        return http.Response.bytes(200, bytes)
+            .with_content_type("application/pdf")
+            .with_header("Content-Disposition", attachment_header("poster.pdf"))
+    }
+    let has_zip = std.sys.Fs.exists(zip_path) catch { std.sys.IoError { .. } => false }
+    if has_zip {
+        let bytes = std.sys.Fs.read(zip_path) catch { std.sys.IoError { .. } => return json_error(500, "No se pudo leer el ZIP.") }
+        return http.Response.bytes(200, bytes)
+            .with_content_type("application/zip")
+            .with_header("Content-Disposition", attachment_header("posters_separados.zip"))
+    }
+    http.Response.status(404)
+}
+
+fn handle_download_file(req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let id = req.param(0) ?? ""
+    let filename = req.param(1) ?? ""
+    if !is_safe_token(id) || !is_safe_token(filename) || filename.contains("..") {
+        return http.Response.status(404)
+    }
+    let path = std.path.join(std.path.join(std.path.join(output_dir(), id), "posters"), filename)
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists { return http.Response.status(404) }
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return json_error(500, "No se pudo leer el archivo.") }
+    http.Response.bytes(200, bytes)
+        .with_content_type("application/pdf")
+        .with_header("Content-Disposition", attachment_header(filename))
+}
+
+fn handle_download_zip(req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let id = req.param(0) ?? ""
+    if !is_safe_token(id) { return http.Response.status(404) }
+    let path = std.path.join(std.path.join(output_dir(), id), "tiles.zip")
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists { return http.Response.status(404) }
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return json_error(500, "No se pudo leer el ZIP.") }
+    http.Response.bytes(200, bytes)
+        .with_content_type("application/zip")
+        .with_header("Content-Disposition", attachment_header("piezas.zip"))
+}
+
+fn handle_preview(req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    let id = req.param(0) ?? ""
+    if !is_safe_token(id) { return http.Response.status(404) }
+    let path = std.path.join(std.path.join(output_dir(), id), "preview.png")
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists { return http.Response.status(404) }
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return json_error(500, "No se pudo leer la vista previa.") }
+    http.Response.bytes(200, bytes).with_content_type("image/png")
+}
+
+fn write_text_plain(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let res = write_file(path, std.bytes.of_str(text))
+    res.is_ok()
+}
+
+fn handle_generate(mut req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let content_type = req.header("content-type") ?? ""
+    let body = req.body_bytes().to_vec()
+    let mp = match parse_multipart(body, content_type) {
+        .Ok(m) => m,
+        .Err(msg) => return json_error(400, msg),
+    }
+    if mp.files.len() == 0 {
+        return json_error(400, "Selecciona al menos una imagen antes de crear el poster.")
+    }
+    let total_bytes: u64 = 0
+    for f in mp.files {
+        total_bytes += f.bytes.len()
+        if f.bytes.len() > MAX_UPLOAD_BYTES {
+            return json_error(413, "La imagen supera el limite de 25 MB.")
+        }
+    }
+    let _ = total_bytes
+    let opts = match parse_web_options(mp.fields) {
+        .Ok(o) => o,
+        .Err(msg) => return json_error(400, msg),
+    }
+    let separate = field_bool(mp.fields, "separate_posters") || field_bool(mp.fields, "separate")
+    let id_u = std.time.wall_ns().to_u64()
+    let job_id = "$id_u"
+    let base_dir = output_dir()
+    let job_dir = std.path.join(base_dir, job_id)
+    if ensure_dir(job_dir).is_err() {
+        return json_error(500, "No se pudo preparar el directorio de salida.")
+    }
+    let files = mp.files
+
+    if files.len() == 1 {
+        let src_bytes: Vec<u8> = Vec.new()
+        for f in move files {
+            src_bytes = f.bytes
+        }
+        let result = match generate_poster_bytes(src_bytes, opts, true) {
+            .Ok(r) => r,
+            .Err(msg) => return json_error(400, msg),
+        }
+        let g = result.grid
+        let total_pages = result.pages.len()
+        let single_pages = g.total_pages() + if opts.assembly_guide { 1u64 } else { 0u64 }
+        let eff = std.f64.round(result.effective_dpi).to_u64()
+        let rdpi = std.f64.round(result.render_dpi).to_u64()
+        let size = result.pdf_bytes.len()
+        let preview_opt = result.preview_png
+        if write_file(std.path.join(job_dir, "poster.pdf"), result.pdf_bytes).is_err() {
+            return json_error(500, "No se pudo guardar el PDF.")
+        }
+        if preview_opt is .Some(png) {
+            let _ = write_file(std.path.join(job_dir, "preview.png"), png)
+        }
+        let instructions = tiles_instructions(total_pages, 1)
+        match tiles_zip(move result.pages, instructions) {
+            .Ok(zip_bytes) => {
+                let _ = write_file(std.path.join(job_dir, "tiles.zip"), zip_bytes)
+            },
+            .Err(_) => (),
+        }
+        let ts = "poster_${g.pages_wide}x${g.pages_high}_${g.paper.key()}_${g.orientation.key()}.pdf"
+        let json = "{\"id\":\"$job_id\",\"isBatch\":false,\"downloadUrl\":\"/api/download/$job_id\",\"downloadZipUrl\":\"/api/download/$job_id/zip\",\"previewUrl\":\"/api/preview/$job_id\",\"filename\":\"$ts\",\"pagesWide\":${g.pages_wide},\"pagesHigh\":${g.pages_high},\"totalPages\":$single_pages,\"widthCm\":${fmt_dec(std.f64.round(g.poster_width_cm() * 10.0) / 10.0, 1)},\"heightCm\":${fmt_dec(std.f64.round(g.poster_height_cm() * 10.0) / 10.0, 1)},\"widthIn\":${fmt_dec(std.f64.round(g.poster_width_in() * 10.0) / 10.0, 1)},\"heightIn\":${fmt_dec(std.f64.round(g.poster_height_in() * 10.0) / 10.0, 1)},\"pageWidthCm\":${fmt_dec(std.f64.round(g.page_width_mm / 10.0 * 10.0) / 10.0, 1)},\"pageHeightCm\":${fmt_dec(std.f64.round(g.page_height_mm / 10.0 * 10.0) / 10.0, 1)},\"paperName\":\"${g.paper.name()}\",\"orientation\":\"${g.orientation.key()}\",\"effectiveDpi\":$eff,\"renderDpi\":$rdpi,\"sizeBytes\":$size}"
+        return json_response(200, json)
+    }
+
+    // Caso múltiple
+    let posters_dir = std.path.join(job_dir, "posters")
+    if ensure_dir(posters_dir).is_err() {
+        return json_error(500, "No se pudo preparar el directorio de posters.")
+    }
+    let batch = match generate_batch(files, opts, separate, true) {
+        .Ok(b) => b,
+        .Err(msg) => return json_error(400, msg),
+    }
+    let BatchResult { items, combined_pdf, separate_zip, total_pages } = batch
+    let item_count = items.len()
+    if separate {
+        if separate_zip is .Some(zbytes) {
+            let _ = write_file(std.path.join(job_dir, "posters_separados.zip"), zbytes)
+        }
+    } else {
+        if combined_pdf is .Some(pdf) {
+            let _ = write_file(std.path.join(job_dir, "poster.pdf"), pdf)
+        }
+    }
+
+    let entries: Vec<ZipEntry> = Vec.new()
+    let items_json = ""
+    let idx: u64 = 0
+    for item in move items {
+        idx += 1
+        let iname = item.name.clone()
+        let fname = "poster_"
+        std.text.push_u64_pad_start(mut fname, idx, 2, std.text.Char(48))
+        fname.push("_")
+        fname.push(iname.clone())
+        fname.push(".pdf")
+        let ig = item.result.grid
+        let ipages = item.result.pages.len()
+        let isize = item.result.pdf_bytes.len()
+        if idx == 1 {
+            if item.result.preview_png is .Some(png) {
+                let _ = write_file(std.path.join(job_dir, "preview.png"), png)
+            }
+        }
+        let _ = write_file(std.path.join(posters_dir, fname), item.result.pdf_bytes)
+        // Piezas individuales para el ZIP
+        let pidx: u64 = 0
+        for page in move item.result.pages {
+            let page_name = if page.is_guide {
+                "page_000_guide.jpg"
+            } else {
+                pidx += 1
+                page_filename(pidx, false)
+            }
+            let arc = "img_"
+            std.text.push_u64_pad_start(mut arc, idx, 2, std.text.Char(48))
+            arc.push("_")
+            arc.push(iname.clone())
+            arc.push("/")
+            arc.push(page_name)
+            entries.push(ZipEntry { name: arc, data: page.jpeg })
+        }
+        let sep_json = if idx > 1 { "," } else { "" }
+        items_json.push(sep_json)
+        items_json.push("{\"name\":\"${json_escape(iname)}\",\"filename\":\"${json_escape(fname)}\",\"pagesWide\":${ig.pages_wide},\"pagesHigh\":${ig.pages_high},\"totalPages\":$ipages,\"widthCm\":${fmt_dec(std.f64.round(ig.poster_width_cm() * 10.0) / 10.0, 1)},\"heightCm\":${fmt_dec(std.f64.round(ig.poster_height_cm() * 10.0) / 10.0, 1)},\"sizeBytes\":$isize,\"downloadUrl\":\"/api/download/$job_id/file/${json_escape(fname)}\"}")
+    }
+    let instructions = tiles_instructions(total_pages, item_count)
+    entries.push(ZipEntry { name: "INSTRUCCIONES_MONTAJE.txt", data: std.bytes.of_str(instructions) })
+    match zip_entries(entries) {
+        .Ok(zip_bytes) => {
+            let _ = write_file(std.path.join(job_dir, "tiles.zip"), zip_bytes)
+        },
+        .Err(_) => (),
+    }
+
+    let first_grid = items_grid_fallback()
+    let _ = first_grid
+    let target_size = if separate {
+        std.sys.Fs.exists(std.path.join(job_dir, "posters_separados.zip")) catch { std.sys.IoError { .. } => false }
+    } else {
+        std.sys.Fs.exists(std.path.join(job_dir, "poster.pdf")) catch { std.sys.IoError { .. } => false }
+    }
+    let target_path = if separate { std.path.join(job_dir, "posters_separados.zip") } else { std.path.join(job_dir, "poster.pdf") }
+    let size_bytes = if target_size {
+        let content = std.sys.Fs.read(target_path) catch { std.sys.IoError { .. } => return json_response(500, "{}") }
+        content.len()
+    } else { 0 }
+    let batch_filename = if separate {
+        "posters_separados_${item_count}_imagenes.zip"
+    } else {
+        "posters_combinados_${item_count}_imagenes.pdf"
+    }
+    let json = "{\"id\":\"$job_id\",\"isBatch\":true,\"separate\":$separate,\"posterCount\":$item_count,\"totalPages\":$total_pages,\"downloadUrl\":\"/api/download/$job_id\",\"downloadZipUrl\":\"/api/download/$job_id/zip\",\"previewUrl\":\"/api/preview/$job_id\",\"filename\":\"$batch_filename\",\"sizeBytes\":$size_bytes,\"items\":[$items_json]}"
+    json_response(200, json)
+}
+
+priv fn items_grid_fallback() -> u64 { 0 }
+
+layer WebApp: http.App needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0u32)?
+        b.add(.Get, "/static/*path", 1u32)?
+        b.add(.Get, "/api/config", 2u32)?
+        b.add(.Get, "/api/health", 3u32)?
+        b.add(.Post, "/api/heartbeat", 4u32)?
+        b.add(.Post, "/api/tab-closed", 5u32)?
+        b.add(.Post, "/api/shutdown", 6u32)?
+        b.add(.Get, "/api/calibration", 7u32)?
+        b.add(.Post, "/api/generate", 8u32)?
+        b.add(.Get, "/api/download/{id}", 9u32)?
+        b.add(.Get, "/api/download/{id}/zip", 10u32)?
+        b.add(.Get, "/api/download/{id}/file/{filename}", 11u32)?
+        b.add(.Get, "/api/preview/{id}", 12u32)?
+        b.add(.Get, "/api/update/status", 13u32)?
+        b.add(.Post, "/api/update/check", 14u32)?
+        b.add(.Post, "/api/update/apply", 15u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) { return res }
+        match req.route_id {
+            0u32 => serve_static(mut req),
+            1u32 => serve_static(mut req),
+            2u32 => json_response(200, "{\"is_local\":true,\"env\":\"local\",\"version\":\"0.4.0\",\"updates_enabled\":false,\"shutdown_enabled\":true}"),
+            3u32 => json_response(200, "{\"ok\":true}"),
+            4u32 => json_response(200, "{\"ok\":true}"),
+            5u32 => json_response(200, "{\"ok\":true}"),
+            6u32 => json_response(200, "{\"ok\":true,\"message\":\"Servidor de PosterMaker cerrado correctamente.\"}"),
+            7u32 => handle_calibration(req),
+            8u32 => handle_generate(mut req),
+            9u32 => handle_download(req),
+            10u32 => handle_download_zip(req),
+            11u32 => handle_download_file(req),
+            12u32 => handle_preview(req),
+            13u32 => json_response(200, "{\"status\":\"disabled\",\"has_update\":false,\"enabled\":false,\"message\":\"Las actualizaciones automaticas estan deshabilitadas en la version Blood.\"}"),
+            14u32 => json_response(200, "{\"ok\":false,\"status\":\"disabled\",\"has_update\":false,\"enabled\":false,\"message\":\"Las actualizaciones automaticas estan deshabilitadas en la version Blood.\"}"),
+            15u32 => json_error(403, "La aplicacion de actualizaciones no esta disponible en la version Blood."),
+            _ => http.Response.status(404),
+        }
+    }
+}
+
+pub fn run_web_server(host: str, port: u64) -> Result<(), str> needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    if port > 65535 { return .Err("Puerto no valido.") }
+    let addr = if host == "0.0.0.0" { http.ANY_ADDR } else { http.LOOPBACK }
+    print_out("PosterMaker Blood: http://${host}:${port}\n")
+    http.serve_with(port.to_u16(), http.ServeOptions { addr }, { _ => .Continue }) catch {
+        std.sys.IoError { .. } => return .Err("No se pudo iniciar el servidor web."),
+        _ => return .Err("Conflicto de rutas HTTP."),
+    }
+    .Ok(())
+}

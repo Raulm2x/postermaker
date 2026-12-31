@@ -1,0 +1,192 @@
+/// Parsing de formularios multipart y opciones para el servidor web.
+namespace postermaker
+
+pub struct Multipart {
+    pub fields: Vec<(str, str)>
+    pub files: Vec<NamedImage>
+}
+
+fn find_byte(hay: [u8], from: u64, needle: u8) -> Option<u64> {
+    let i = from
+    while i < hay.len() {
+        if hay[i] == needle { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+fn find_seq(hay: [u8], from: u64, needle: [u8]) -> Option<u64> {
+    if needle.len() == 0 { return .Some(from) }
+    if from + needle.len() > hay.len() { return .None }
+    let first = needle[0]
+    let mut_at = from
+    while mut_at + needle.len() <= hay.len() {
+        let pos = find_byte(hay, mut_at, first) ?? return .None
+        if pos + needle.len() > hay.len() { return .None }
+        let is_ok = true
+        let j: u64 = 1
+        while j < needle.len() {
+            if hay[pos + j] != needle[j] { is_ok = false; break }
+            j += 1
+        }
+        if is_ok { return .Some(pos) }
+        mut_at = pos + 1
+    }
+    .None
+}
+
+fn quote_attr(s: str, key: str) -> Option<str> {
+    let marker = "${key}=\""
+    let at = s.find(marker) ?? return .None
+    let start = at + marker.len()
+    let rest = s[start..s.len()]
+    let end = rest.find("\"") ?? return .None
+    .Some(rest[..end].clone())
+}
+
+fn header_line(s: str, prefix_lower: str) -> Option<str> {
+    for line in s.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() >= prefix_lower.len() {
+            let segment: str = trimmed[..prefix_lower.len()].clone()
+            let head = std.text.ascii_lower_str(segment)
+            if head == prefix_lower {
+                return .Some(trimmed[prefix_lower.len()..trimmed.len()].clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Separa un cuerpo multipart/form-data en campos y archivos.
+pub fn parse_multipart(body: [u8], content_type: str) -> Result<Multipart, str> {
+    let ct_lower = std.text.ascii_lower_str(content_type)
+    if !ct_lower.contains("multipart/form-data") {
+        return .Err("Se esperaba un formulario multipart/form-data.")
+    }
+    let bpos = content_type.find("boundary=") ?? return .Err("Falta el limite multipart.")
+    let rest = content_type[bpos + 9..content_type.len()].trim()
+    let boundary = rest.split(";")[0].trim().trim_matches("\"")
+    if boundary.is_empty() { return .Err("Limite multipart vacío.") }
+
+    let delim = "--${boundary}"
+    let delim_bytes = std.bytes.of_str(delim)
+    let next_marker = std.bytes.of_str("\r\n${delim}")
+
+    let fields: Vec<(str, str)> = Vec.new()
+    let files: Vec<NamedImage> = Vec.with_capacity(4)
+
+    let first = find_seq(body, 0, delim_bytes) ?? return .Err("Cuerpo multipart sin limite inicial.")
+    let mut_pos = first + delim_bytes.len()
+    while mut_pos < body.len() {
+        // Fin del multipart: --boundary--
+        if mut_pos + 1 < body.len() && body[mut_pos] == '-' && body[mut_pos + 1] == '-' { break }
+        if mut_pos + 1 < body.len() && body[mut_pos] == '\r' && body[mut_pos + 1] == '\n' { mut_pos += 2 }
+        else if mut_pos < body.len() && body[mut_pos] == '\n' { mut_pos += 1 }
+
+        let hdr_end = find_seq(body, mut_pos, std.bytes.of_str("\r\n\r\n")) ?? return .Err("Cabecera multipart incompleta.")
+        let hdr_str = std.text.from_utf8_slice(body[mut_pos..hdr_end]) catch { std.Malformed { .. } => return .Err("Cabecera multipart inválida.") }
+        let content_start = hdr_end + 4
+        let content_end = find_seq(body, content_start, next_marker) ?? body.len()
+        let value_bytes = body[content_start..content_end]
+
+        let disp = header_line(hdr_str, "content-disposition:") ?? ""
+        let name = quote_attr(disp, "name") ?? ""
+        let filename = quote_attr(disp, "filename")
+        if filename is .Some(fname) {
+            if !fname.is_empty() && value_bytes.len() > 0 {
+                let base = stem(fname)
+                files.push(NamedImage { name: base, bytes: value_bytes.to_vec() })
+            }
+        } else if !name.is_empty() {
+            let vbuf = std.bytes.Bytes.from_vec(value_bytes.to_vec())
+            let v = vbuf.into_str_lossy()
+            fields.push((name, v))
+        }
+
+        if content_end >= body.len() { break }
+        mut_pos = content_end + next_marker.len()
+    }
+    .Ok(Multipart { fields, files })
+}
+
+pub fn get_field(fields: [(str, str)], key: str) -> Option<str> {
+    for (k, v) in fields {
+        if k == key { return .Some(v.clone()) }
+    }
+    .None
+}
+
+pub fn field_bool(fields: [(str, str)], key: str) -> bool {
+    let raw = get_field(fields, key) ?? "false"
+    let v = std.text.ascii_lower_str(raw.trim())
+    v == "1" || v == "true" || v == "on" || v == "yes"
+}
+
+fn parse_field_f64(fields: [(str, str)], key: str, default: f64, lo: f64, hi: f64, label: str) -> Result<f64, str> {
+    let raw = get_field(fields, key)
+    if raw is .None { return .Ok(default) }
+    let text = raw ?? ""
+    let value = std.num.parse_f64(text.trim()) catch { _ => return .Err("$label no es valido.") }
+    if value < lo || value > hi { return .Err("$label debe estar entre ${fmt_dec(lo, 0)} y ${fmt_dec(hi, 0)}.") }
+    .Ok(value)
+}
+
+fn parse_field_u64(fields: [(str, str)], key: str, default: u64, lo: u64, hi: u64, label: str) -> Result<u64, str> {
+    let raw = get_field(fields, key)
+    if raw is .None { return .Ok(default) }
+    let text = raw ?? ""
+    let value = std.num.parse_u64(text.trim()) catch { _ => return .Err("$label no es valido.") }
+    if value < lo || value > hi { return .Err("$label debe estar entre $lo y $hi.") }
+    .Ok(value)
+}
+
+/// Construye las opciones del póster a partir del formulario web.
+pub fn parse_web_options(fields: [(str, str)]) -> Result<GenerateOptions, str> {
+    let dim_mode = std.text.ascii_lower_str((get_field(fields, "dimension_mode") ?? "wide").trim())
+    let pages_wide: u64 = 0
+    let pages_high: u64 = 0
+    if dim_mode == "high" {
+        pages_high = parse_field_u64(fields, "pages_high", 3, 1, 10, "El alto en paginas")?
+    } else if get_field(fields, "pages_wide") is .Some(_) {
+        pages_wide = parse_field_u64(fields, "pages_wide", 3, 1, 10, "El ancho en paginas")?
+    } else if get_field(fields, "pages_high") is .Some(_) {
+        pages_high = parse_field_u64(fields, "pages_high", 3, 1, 10, "El alto en paginas")?
+    } else {
+        pages_wide = 3
+    }
+
+    let paper_raw = get_field(fields, "paper") ?? "letter"
+    let paper = parse_paper(paper_raw) ?? return .Err("El tamano de papel no es valido.")
+    let orient_raw = get_field(fields, "orientation") ?? "portrait"
+    let orientation = parse_orientation(orient_raw) ?? return .Err("La orientacion no es valida.")
+    let margin = parse_field_f64(fields, "margin", 3.0, 0.0, 30.0, "El margen")?
+    let overlap = parse_field_f64(fields, "overlap", 0.0, 0.0, 25.0, "El solapamiento")?
+    let dpi = parse_field_u64(fields, "dpi", 300, 72, 600, "La resolucion")?
+    let marks = field_bool(fields, "marks")
+    let labels = field_bool(fields, "labels")
+    let has_skip = get_field(fields, "skip_guide") is .Some(_) || get_field(fields, "skip-guide") is .Some(_)
+    let guide = if has_skip {
+        !(field_bool(fields, "skip_guide") || field_bool(fields, "skip-guide"))
+    } else {
+        field_bool(fields, "guide") || field_bool(fields, "assembly_guide")
+    }
+    let color_raw = get_field(fields, "color_mode") ?? get_field(fields, "color") ?? "color"
+    let color = parse_color_mode(color_raw) ?? .Color
+    let opts = GenerateOptions {
+        pages_wide,
+        pages_high,
+        paper,
+        orientation,
+        margins: Margins.uniform(margin),
+        dpi,
+        overlap_mm: overlap,
+        marks,
+        labels,
+        color_mode: color,
+        assembly_guide: guide,
+        jpeg_quality: 92,
+    }
+    if opts.validate() is .Some(msg) { return .Err(msg) }
+    .Ok(opts)
+}

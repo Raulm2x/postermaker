@@ -1,0 +1,137 @@
+/// Carga y preparación de la imagen de origen (puerto de postermaker/image.py).
+namespace postermaker
+
+pub const MAX_SOURCE_PIXELS: u64 = 80_000_000
+
+@derive(Copy, Eq, Show)
+pub enum ColorMode { Color, Grayscale, Monochrome }
+
+pub struct PreparedSource {
+    pub image: image.Image
+    pub effective_dpi: f64
+}
+
+pub fn parse_color_mode(raw: str) -> Option<ColorMode> {
+    let key = std.text.ascii_lower_str(raw.trim())
+    if key == "color" || key == "rgb" || key.is_empty() { return .Some(.Color) }
+    if key == "grayscale" || key == "bw" || key == "bn" || key == "gris" || key == "grises" { return .Some(.Grayscale) }
+    if key == "monochrome" || key == "mono" || key == "high_contrast" || key == "umbral" || key == "1bit" { return .Some(.Monochrome) }
+    .None
+}
+
+pub fn ColorMode.key(m: ColorMode) -> str {
+    match m { .Color => "color", .Grayscale => "grayscale", .Monochrome => "monochrome" }
+}
+
+pub fn color_modes() -> str { "color, grayscale, monochrome" }
+
+/// Decodifica bytes de imagen y la deja en RGBA aplanada sobre blanco.
+pub fn decode_image(bytes: [u8]) -> Result<image.Image, str> {
+    let caps = image.Caps { max_pixels: MAX_SOURCE_PIXELS, max_chunks: image.DEFAULT_MAX_CHUNKS }
+    let decoded = image.decode(bytes, caps) catch {
+        image.Error.PixelLimit { .. } => return .Err("La imagen es demasiado grande para procesarla."),
+        _ => return .Err("No se pudo leer la imagen. Usa un archivo JPG, PNG o WebP válido."),
+    }
+    let pixels = decoded.w.to_u64() * decoded.h.to_u64()
+    if pixels > MAX_SOURCE_PIXELS {
+        return .Err("La imagen supera el máximo de 80 MP.")
+    }
+    // Aplanar transparencia sobre blanco (0x00ffffff).
+    if decoded.pixels.len() == pixels * 4 {
+        let has_transparency = has_alpha(decoded.pixels.view_of())
+        if has_transparency {
+            let flat = image.flatten_rgba(decoded, 0x00ff_ffff) catch {
+                _ => return .Err("No se pudo preparar la imagen."),
+            }
+            return .Ok(flat)
+        }
+        return .Ok(image.Image { w: decoded.w, h: decoded.h, pixels: decoded.pixels })
+    }
+    .Ok(decoded)
+}
+
+priv fn has_alpha(px: [u8]) -> bool {
+    let i: u64 = 3
+    while i < px.len() {
+        if px[i] != 255 { return true }
+        i += 4
+    }
+    false
+}
+
+pub fn load_image(path: str) -> Result<image.Image, str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return .Err("No se pudo abrir la imagen: $path"),
+    }
+    if bytes.len() == 0 { return .Err("No se pudo leer la imagen. Usa un archivo JPG, PNG o WebP válido.") }
+    decode_image(bytes)
+}
+
+/// Recorta centrada la imagen al aspecto indicado (ancho / alto).
+pub fn center_crop_to_aspect(src: view image.Image, aspect: f64) -> Result<image.Image, str> {
+    if aspect <= 0.0 { return .Err("El aspecto debe ser mayor que cero.") }
+    let width = src.w.to_f64()
+    let height = src.h.to_f64()
+    let current = width / height
+    if std.f64.abs(current - aspect) < 1e-6 {
+        return .Ok(image.Image { w: src.w, h: src.h, pixels: src.pixels.clone() })
+    }
+    let rect: image.Rect = if current > aspect {
+        let nw = std.num.max<u64>(1, std.f64.round(height * aspect).to_u64())
+        let left = (src.w.to_u64() - nw) / 2
+        image.Rect { x: left.to_u32(), y: 0, w: nw.to_u32(), h: src.h }
+    } else {
+        let nh = std.num.max<u64>(1, std.f64.round(width / aspect).to_u64())
+        let top = (src.h.to_u64() - nh) / 2
+        image.Rect { x: 0, y: top.to_u32(), w: src.w, h: nh.to_u32() }
+    }
+    let cropped = image.crop(src, rect) catch { _ => return .Err("No se pudo recortar la imagen.") }
+    .Ok(cropped)
+}
+
+/// Aplica un modo de color a la imagen in-place.
+pub fn apply_color_mode(move img: image.Image, mode: ColorMode) -> image.Image {
+    if mode == .Color { return img }
+    let n = img.pixels.len()
+    let px = img.pixels.slice_mut(0, n)
+    let i: u64 = 0
+    if mode == .Grayscale {
+        while i + 3 < n {
+            let r = px[i].to_u64()
+            let g = px[i + 1].to_u64()
+            let b = px[i + 2].to_u64()
+            let lum = ((r * 299 + g * 587 + b * 114 + 500) / 1000).to_u8()
+            px[i] = lum
+            px[i + 1] = lum
+            px[i + 2] = lum
+            px[i + 3] = 255
+            i += 4
+        }
+        return img
+    }
+    while i + 3 < n {
+        let r = px[i].to_u64()
+        let g = px[i + 1].to_u64()
+        let b = px[i + 2].to_u64()
+        let lum = (r * 299 + g * 587 + b * 114) / 1000
+        let v: u8 = if lum > 130 { 255 } else { 0 }
+        px[i] = v
+        px[i + 1] = v
+        px[i + 2] = v
+        px[i + 3] = 255
+        i += 4
+    }
+    img
+}
+
+/// Recorta la imagen al aspecto del póster, aplica color y calcula su DPI efectivo.
+pub fn prepare_source(src: image.Image, g: Grid, mode: ColorMode) -> Result<PreparedSource, str> {
+    let aspect = g.poster_width_mm / g.poster_height_mm
+    let cropped = center_crop_to_aspect(src, aspect)?
+    let processed = apply_color_mode(cropped, mode)
+    let width_in = g.poster_width_mm / MM_PER_INCH
+    let height_in = g.poster_height_mm / MM_PER_INCH
+    let dpi_x = processed.w.to_f64() / width_in
+    let dpi_y = processed.h.to_f64() / height_in
+    .Ok(PreparedSource { image: processed, effective_dpi: std.f64.min(dpi_x, dpi_y) })
+}

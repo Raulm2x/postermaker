@@ -1,0 +1,151 @@
+/// Cálculo de la cuadrícula de hojas del póster (puerto de postermaker/grid.py).
+namespace postermaker
+
+pub const MAX_PAGES_WIDE: u64 = 10
+pub const MAX_TOTAL_PAGES: u64 = 150
+pub const MIN_USABLE_MM: f64 = 10.0
+
+@derive(Copy, Show)
+pub struct Grid {
+    pub pages_wide: u64
+    pub pages_high: u64
+    pub paper: Paper
+    pub orientation: Orientation
+    pub margins: Margins
+    pub page_width_mm: f64
+    pub page_height_mm: f64
+    pub usable_width_mm: f64
+    pub usable_height_mm: f64
+    pub poster_height_mm: f64
+    pub poster_width_mm: f64
+}
+
+pub fn Grid.total_pages(g: Grid) -> u64 { g.pages_wide * g.pages_high }
+
+pub fn Grid.last_row_height_mm(g: Grid) -> f64 {
+    g.poster_height_mm - (g.pages_high - 1).to_f64() * g.usable_height_mm
+}
+
+pub fn Grid.last_col_width_mm(g: Grid) -> f64 {
+    g.poster_width_mm - (g.pages_wide - 1).to_f64() * g.usable_width_mm
+}
+
+pub fn Grid.poster_width_cm(g: Grid) -> f64 { g.poster_width_mm / 10.0 }
+pub fn Grid.poster_height_cm(g: Grid) -> f64 { g.poster_height_mm / 10.0 }
+pub fn Grid.poster_width_in(g: Grid) -> f64 { g.poster_width_mm / MM_PER_INCH }
+pub fn Grid.poster_height_in(g: Grid) -> f64 { g.poster_height_mm / MM_PER_INCH }
+pub fn Grid.page_label(g: Grid) -> str { page_label(g.paper, g.orientation) }
+
+/// Rectángulo de imagen dentro de una hoja, sin solapamiento.
+pub fn Grid.image_box_in_page_mm(g: Grid, row: u64, col: u64) -> (f64, f64, f64, f64) {
+    let width = if col < g.pages_wide - 1 { g.usable_width_mm } else { g.last_col_width_mm() }
+    let height = if row < g.pages_high - 1 { g.usable_height_mm } else { g.last_row_height_mm() }
+    (g.margins.left, g.margins.top, g.margins.left + width, g.margins.top + height)
+}
+
+/// Rectángulo de imagen (x0, y0, x1, y1) que va en una hoja.
+pub fn Grid.tile_box_mm(g: Grid, row: u64, col: u64, overlap_mm: f64) -> (f64, f64, f64, f64) {
+    let uw = g.usable_width_mm
+    let uh = g.usable_height_mm
+    let overlap = std.f64.min(overlap_mm / 2.0, std.f64.min(uw / 2.0, uh / 2.0))
+
+    let x0 = col.to_f64() * uw
+    let x1 = std.f64.min(x0 + uw, g.poster_width_mm)
+    let y0 = row.to_f64() * uh
+    let y1 = std.f64.min(y0 + uh, g.poster_height_mm)
+
+    let x0 = if overlap > 0.0 && col > 0 { x0 - overlap } else { x0 }
+    let x1 = if overlap > 0.0 && col < g.pages_wide - 1 { x1 + overlap } else { x1 }
+    let y0 = if overlap > 0.0 && row > 0 { y0 - overlap } else { y0 }
+    let y1 = if overlap > 0.0 && row < g.pages_high - 1 { y1 + overlap } else { y1 }
+
+    (
+        std.f64.max(0.0, x0),
+        std.f64.max(0.0, y0),
+        std.f64.min(g.poster_width_mm, x1),
+        std.f64.min(g.poster_height_mm, y1),
+    )
+}
+
+/// Dónde empieza el trozo de imagen dentro de la hoja, en mm.
+pub fn Grid.paste_offset_mm(g: Grid, row: u64, col: u64, overlap_mm: f64) -> (f64, f64) {
+    let (x0, y0, _, _) = g.tile_box_mm(row, col, overlap_mm)
+    (
+        g.margins.left + (x0 - col.to_f64() * g.usable_width_mm),
+        g.margins.top + (y0 - row.to_f64() * g.usable_height_mm),
+    )
+}
+
+/// Calcula cuántas hojas hacen falta para conservar el aspecto.
+/// `pages_high_or_zero` es 0 cuando no se indicó.
+pub fn compute_grid(
+    image_width: u64,
+    image_height: u64,
+    pages_wide_in: u64,
+    pages_high_or_zero: u64,
+    paper: Paper,
+    orientation: Orientation,
+    margins: Margins,
+) -> Result<Grid, str> {
+    if image_width == 0 || image_height == 0 {
+        return .Err("La imagen no tiene dimensiones válidas.")
+    }
+    if pages_wide_in == 0 && pages_high_or_zero == 0 {
+        return .Err("Debes especificar pages_wide o pages_high.")
+    }
+    if margins.validate() is .Some(msg) { return .Err(msg) }
+    let (page_w, page_h) = page_size_mm(paper, orientation)
+    let usable_w = page_w - margins.horizontal()
+    let usable_h = page_h - margins.vertical()
+    if usable_w < MIN_USABLE_MM || usable_h < MIN_USABLE_MM {
+        return .Err("Los márgenes son demasiado grandes para este tamaño de papel.")
+    }
+
+    let image_aspect = image_width.to_f64() / image_height.to_f64()
+    let computed_pages_wide: u64 = 0
+    let computed_pages_high: u64 = 0
+    let poster_width: f64 = 0.0
+    let poster_height: f64 = 0.0
+
+    if pages_wide_in > 0 {
+        if pages_wide_in > MAX_PAGES_WIDE {
+            return .Err("El ancho máximo es 10 páginas.")
+        }
+        poster_width = pages_wide_in.to_f64() * usable_w
+        let ideal_height = poster_width / image_aspect
+        let rows = std.f64.ceil(ideal_height / usable_h - 1e-9).to_u64()
+        computed_pages_high = std.num.max<u64>(1, rows)
+        computed_pages_wide = pages_wide_in
+        poster_height = ideal_height
+    } else {
+        if pages_high_or_zero > MAX_PAGES_WIDE {
+            return .Err("El alto máximo es 10 páginas.")
+        }
+        poster_height = pages_high_or_zero.to_f64() * usable_h
+        let ideal_width = poster_height * image_aspect
+        let cols = std.f64.ceil(ideal_width / usable_w - 1e-9).to_u64()
+        computed_pages_wide = std.num.max<u64>(1, cols)
+        computed_pages_high = pages_high_or_zero
+        poster_width = ideal_width
+    }
+
+    let total = computed_pages_wide * computed_pages_high
+    if total > MAX_TOTAL_PAGES {
+        let msg = "El póster saldría con $total hojas; el máximo es 150. Reduce el tamaño o usa otra orientación."
+        return .Err(msg)
+    }
+
+    .Ok(Grid {
+        pages_wide: computed_pages_wide,
+        pages_high: computed_pages_high,
+        paper,
+        orientation,
+        margins,
+        page_width_mm: page_w,
+        page_height_mm: page_h,
+        usable_width_mm: usable_w,
+        usable_height_mm: usable_h,
+        poster_height_mm: poster_height,
+        poster_width_mm: poster_width,
+    })
+}

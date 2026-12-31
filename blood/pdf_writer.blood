@@ -1,0 +1,86 @@
+/// Escritor mínimo de PDF con páginas JPEG (equivalente a postermaker/pdf.py).
+namespace postermaker
+
+pub struct PdfPage {
+    pub jpeg: Vec<u8>
+    pub width_px: u32
+    pub height_px: u32
+}
+
+priv fn fmt_f64(value: f64, decimals: u64) -> str {
+    let s = ""
+    std.text.push_f64_trimmed(mut s, value, decimals.to_u8())
+    s
+}
+
+/// Escribe un PDF multipágina con las páginas JPEG y el tamaño exacto en mm.
+pub fn write_pdf_pages(
+    pages: [RenderedPage],
+    page_width_mm: f64,
+    page_height_mm: f64,
+    title: str,
+) -> Vec<u8> {
+    let w_pt = page_width_mm / MM_PER_INCH * PT_PER_INCH
+    let h_pt = page_height_mm / MM_PER_INCH * PT_PER_INCH
+    let w_pt_str = fmt_f64(w_pt, 4)
+    let h_pt_str = fmt_f64(h_pt, 4)
+    let n = pages.len()
+
+    let out = std.bytes.Bytes.new()
+    let offsets: Vec<u64> = Vec.with_capacity(n * 3 + 4)
+    out.push_str("%PDF-1.4\n%")
+    out.push_bytes([0xe2u8, 0xe3, 0xcf, 0xd3])
+    out.push_byte('\n')
+
+    // 1: Catalog, 2: Pages, 3: Info
+    offsets.push(out.len())
+    out.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+
+    offsets.push(out.len())
+    out.push_str("2 0 obj\n<< /Type /Pages /Kids [")
+    for i in 0..n {
+        let page_obj = 4 + i * 3
+        out.push_str("${page_obj} 0 R ")
+    }
+    out.push_str("] /Count $n >>\nendobj\n")
+
+    offsets.push(out.len())
+    let safe_title = ascii_pdf_title(title)
+    out.push_str("3 0 obj\n<< /Title ($safe_title) /Producer (PosterMaker Blood) >>\nendobj\n")
+
+    for i in 0..n {
+        let page_obj = 4 + i * 3
+        let content_obj = page_obj + 1
+        let image_obj = page_obj + 2
+        let p = pages[i]
+
+        offsets.push(out.len())
+        out.push_str("$page_obj 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 $w_pt_str $h_pt_str] /Resources << /XObject << /Im0 $image_obj 0 R >> >> /Contents $content_obj 0 R >>\nendobj\n")
+
+        let content = "q $w_pt_str 0 0 $h_pt_str 0 0 cm /Im0 Do Q\n"
+        offsets.push(out.len())
+        out.push_str("$content_obj 0 obj\n<< /Length ${content.len()} >>\nstream\n$content endstream\nendobj\n")
+
+        offsets.push(out.len())
+        out.push_str("$image_obj 0 obj\n<< /Type /XObject /Subtype /Image /Width ${p.width_px} /Height ${p.height_px} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${p.jpeg.len()} >>\nstream\n")
+        out.push_bytes(p.jpeg)
+        out.push_str("\nendstream\nendobj\n")
+    }
+
+    let xref_at = out.len()
+    let total_objs = 3 + n * 3
+    out.push_str("xref\n0 ${total_objs + 1}\n")
+    out.push_str("0000000000 65535 f \n")
+    for off in offsets {
+        let s = ""
+        std.text.push_u64_pad_start(mut s, off, 10, std.text.Char(48))
+        out.push_str("$s 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size ${total_objs + 1} /Root 1 0 R /Info 3 0 R >>\nstartxref\n$xref_at\n%%EOF\n")
+    out.into_vec()
+}
+
+priv fn ascii_pdf_title(s: str) -> str {
+    let _ = s
+    "PosterMaker"
+}

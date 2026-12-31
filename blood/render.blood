@@ -1,0 +1,432 @@
+/// Generación de las hojas JPEG del póster, vista previa y guía de montaje.
+namespace postermaker
+
+@derive(Copy)
+pub struct RenderOptions {
+    pub dpi: u64 = 300
+    pub overlap_mm: f64 = 0.0
+    pub marks: bool = false
+    pub labels: bool = false
+    pub assembly_guide: bool = false
+    pub jpeg_quality: u64 = 92
+}
+
+pub struct RenderedPage {
+    pub jpeg: Vec<u8>
+    pub width_px: u32
+    pub height_px: u32
+    pub is_guide: bool
+}
+
+pub struct RenderResult {
+    pub pages: Vec<RenderedPage>
+    pub render_dpi: f64
+    pub page_width_px: u32
+    pub page_height_px: u32
+}
+
+pub fn fmt_dec(value: f64, decimals: u8) -> str {
+    let s = ""
+    std.text.push_f64_trimmed(mut s, value, decimals)
+    s
+}
+
+fn px(mm: f64, dpi: f64) -> i64 {
+    std.f64.round(mm / MM_PER_INCH * dpi).to_i64()
+}
+
+fn size_px(mm: f64, dpi: f64) -> u64 {
+    std.num.max<u64>(1, px(mm, dpi).to_u64())
+}
+
+/// Copia `piece` sobre `page` en (dx, dy), recortando lo que quede fuera.
+fn paste_image(mut page: image.Image, piece: image.Image, dx: i64, dy: i64) {
+    let pw = page.w.to_i64()
+    let ph = page.h.to_i64()
+    let iw = piece.w.to_i64()
+    let ih = piece.h.to_i64()
+    let sx0 = std.num.max<i64>(0, -dx)
+    let sy0 = std.num.max<i64>(0, -dy)
+    let x0 = std.num.max<i64>(0, dx)
+    let y0 = std.num.max<i64>(0, dy)
+    let x1 = std.num.min<i64>(pw, dx + iw)
+    let y1 = std.num.min<i64>(ph, dy + ih)
+    if x1 <= x0 || y1 <= y0 { return }
+    let w = (x1 - x0).to_u64() * 4
+    let pn = page.pixels.len()
+    let sn = piece.pixels.len()
+    let src = piece.pixels.view_of()
+    let y = y0
+    while y < y1 {
+        let src_y = sy0 + (y - y0)
+        let src_at = (src_y.to_u64() * piece.w.to_u64() + sx0.to_u64()) * 4
+        let dst_at = (y.to_u64() * page.w.to_u64() + x0.to_u64()) * 4
+        if src_at + w <= sn && dst_at + w <= pn {
+            let dst = page.pixels.slice_mut(dst_at, dst_at + w)
+            let src_row = src[src_at..src_at + w]
+            let _ = std.slice.copy_bytes(mut dst, src_row)
+        }
+        y += 1
+    }
+}
+
+/// Mezcla una miniatura con blanco al 30 % (alpha=0.30 del original).
+fn blend_white_30(src: view image.Image, w: u32, h: u32) -> image.Image {
+    let resized = image.resample(src, w, h, .Lanczos) catch {
+        image.Error.Malformed => return new_canvas(w.to_u64(), h.to_u64()),
+        image.Error.Unsupported => return new_canvas(w.to_u64(), h.to_u64()),
+        image.Error.PixelLimit { .. } => return new_canvas(w.to_u64(), h.to_u64()),
+    }
+    let n = resized.pixels.len()
+    let pxv = resized.pixels.slice_mut(0, n)
+    let i: u64 = 0
+    while i + 3 < n {
+        pxv[i] = ((pxv[i].to_u64() * 30 + 255 * 70 + 50) / 100).to_u8()
+        pxv[i + 1] = ((pxv[i + 1].to_u64() * 30 + 255 * 70 + 50) / 100).to_u8()
+        pxv[i + 2] = ((pxv[i + 2].to_u64() * 30 + 255 * 70 + 50) / 100).to_u8()
+        pxv[i + 3] = 255
+        i += 4
+    }
+    resized
+}
+
+fn draw_crop_marks(mut img: image.Image, g: Grid, dpi: f64, row: u64, col: u64) {
+    let m = g.margins
+    let (left, top, right, bottom) = g.image_box_in_page_mm(row, col)
+    let space_right = g.page_width_mm - right
+    let space_below = g.page_height_mm - bottom
+    let lt = std.f64.min(3.0, m.top * 0.8)
+    let lb = std.f64.min(3.0, space_below * 0.8)
+    let ll = std.f64.min(3.0, m.left * 0.8)
+    let lr = std.f64.min(3.0, space_right * 0.8)
+    if std.f64.min(std.f64.min(lt, lb), std.f64.min(ll, lr)) < 0.6 { return }
+    let width = std.num.max<i64>(1, px(0.2, dpi))
+    let r: u8 = 135
+    let gcol: u8 = 135
+    let b: u8 = 135
+    let l = px(left, dpi)
+    let rr = px(right, dpi)
+    let t = px(top, dpi)
+    let bo = px(bottom, dpi)
+    let tl = px(ll, dpi)
+    let tr = px(lr, dpi)
+    let tt = px(lt, dpi)
+    let tb = px(lb, dpi)
+    // superior izquierda
+    draw_hline(mut img, l - tl, l, t, width, r, gcol, b)
+    draw_vline(mut img, l, t - tt, t, width, r, gcol, b)
+    // superior derecha
+    draw_hline(mut img, rr, rr + tr, t, width, r, gcol, b)
+    draw_vline(mut img, rr, t - tt, t, width, r, gcol, b)
+    // inferior izquierda
+    draw_hline(mut img, l - tl, l, bo, width, r, gcol, b)
+    draw_vline(mut img, l, bo, bo + tb, width, r, gcol, b)
+    // inferior derecha
+    draw_hline(mut img, rr, rr + tr, bo, width, r, gcol, b)
+    draw_vline(mut img, rr, bo, bo + tb, width, r, gcol, b)
+}
+
+fn draw_page_label(
+    mut img: image.Image,
+    g: Grid,
+    dpi: f64,
+    page_width_px: u64,
+    index: u64,
+    row: u64,
+    col: u64,
+) {
+    if g.margins.bottom < 3.0 { return }
+    let font_mm = std.f64.min(3.6, g.margins.bottom * 0.42)
+    let font_px = std.num.max<u64>(8, size_px(font_mm, dpi))
+    let scale = std.num.max<u64>(1, (font_px + 3) / 7)
+    let (_, _, _, image_bottom) = g.image_box_in_page_mm(row, 0)
+    let space_below = g.page_height_mm - image_bottom
+    let label_y_mm = if row < g.pages_high - 1 {
+        g.page_height_mm - g.margins.bottom / 2.0
+    } else {
+        image_bottom + std.f64.min(4.0, space_below / 2.0)
+    }
+    let text = "${index}/${g.total_pages()}  F${row + 1} C${col + 1}"
+    draw_text_centered(mut img, (page_width_px / 2).to_i64(), px(label_y_mm, dpi), text, scale, 120, 120, 120)
+}
+
+/// Divide la imagen de origen en hojas JPEG listas para el PDF.
+pub fn render_pages(
+    source: view image.Image,
+    g: Grid,
+    options: RenderOptions,
+) -> Result<RenderResult, str> {
+    if source.w == 0 || source.h == 0 { return .Err("La imagen de origen está vacía.") }
+    let sw = source.w.to_u64()
+    let sh = source.h.to_u64()
+    let width_in = g.poster_width_mm / MM_PER_INCH
+    let height_in = g.poster_height_mm / MM_PER_INCH
+    let effective_dpi = std.f64.min(sw.to_f64() / width_in, sh.to_f64() / height_in)
+    let cap_dpi = options.dpi.to_f64()
+    let render_dpi = std.f64.max(72.0, std.f64.min(cap_dpi, effective_dpi))
+    let page_w = size_px(g.page_width_mm, render_dpi)
+    let page_h = size_px(g.page_height_mm, render_dpi)
+    let src_x = sw.to_f64() / g.poster_width_mm
+    let src_y = sh.to_f64() / g.poster_height_mm
+
+    let pages: Vec<RenderedPage> = Vec.with_capacity(g.total_pages() + 1)
+    let index: u64 = 0
+
+    if options.assembly_guide {
+        let guide = assembly_guide_image(source, g, render_dpi, options.overlap_mm)
+        let jpeg = image.jpeg_encode(guide, options.jpeg_quality.to_u32()) catch {
+            _ => return .Err("No se pudo codificar la hoja de guía en JPEG."),
+        }
+        pages.push(RenderedPage { jpeg, width_px: guide.w, height_px: guide.h, is_guide: true })
+    }
+
+    for row in 0..g.pages_high {
+        for col in 0..g.pages_wide {
+            index += 1
+            let (x0, y0, x1, y1) = g.tile_box_mm(row, col, options.overlap_mm)
+            let left = clamp_round(x0 * src_x, 0, sw - 1)
+            let top = clamp_round(y0 * src_y, 0, sh - 1)
+            let right = std.num.max<u64>(left + 1, std.num.min<u64>(sw, std.f64.round(x1 * src_x).to_u64()))
+            let bottom = std.num.max<u64>(top + 1, std.num.min<u64>(sh, std.f64.round(y1 * src_y).to_u64()))
+            let target_w = size_px(x1 - x0, render_dpi).to_u32()
+            let target_h = size_px(y1 - y0, render_dpi).to_u32()
+            let rect = image.Rect {
+                x: left.to_u32(),
+                y: top.to_u32(),
+                w: (right - left).to_u32(),
+                h: (bottom - top).to_u32(),
+            }
+            let piece = image.resample_region(source, rect, target_w, target_h, .Lanczos) catch {
+                _ => return .Err("No se pudo redimensionar una hoja del póster."),
+            }
+            let page = new_canvas(page_w, page_h)
+            let (paste_x_mm, paste_y_mm) = g.paste_offset_mm(row, col, options.overlap_mm)
+            paste_image(mut page, piece, px(paste_x_mm, render_dpi), px(paste_y_mm, render_dpi))
+            if options.marks {
+                draw_crop_marks(mut page, g, render_dpi, row, col)
+            }
+            if options.labels {
+                draw_page_label(mut page, g, render_dpi, page_w, index, row, col)
+            }
+            let jpeg = image.jpeg_encode(page, options.jpeg_quality.to_u32()) catch {
+                _ => return .Err("No se pudo codificar una hoja en JPEG."),
+            }
+            pages.push(RenderedPage { jpeg, width_px: page.w, height_px: page.h, is_guide: false })
+        }
+    }
+
+    .Ok(RenderResult {
+        pages,
+        render_dpi,
+        page_width_px: page_w.to_u32(),
+        page_height_px: page_h.to_u32(),
+    })
+}
+
+fn clamp_round(value: f64, lo: u64, hi: u64) -> u64 {
+    let v = std.f64.round(value)
+    if v < lo.to_f64() { return lo }
+    if v > hi.to_f64() { return hi }
+    v.to_u64()
+}
+
+/// Vista previa con las líneas de corte, para el CLI (PNG).
+pub fn render_preview_png(source: view image.Image, g: Grid, max_width: u64, max_height: u64) -> Result<Vec<u8>, str> {
+    let sw = source.w.to_f64()
+    let sh = source.h.to_f64()
+    let scale = std.f64.min(1.0, std.f64.min(max_width.to_f64() / sw, max_height.to_f64() / sh))
+    let tw = std.num.max<u64>(1, std.f64.round(sw * scale).to_u64())
+    let th = std.num.max<u64>(1, std.f64.round(sh * scale).to_u64())
+    let preview = image.resample(source, tw.to_u32(), th.to_u32(), .Lanczos) catch {
+        _ => return .Err("No se pudo crear la vista previa."),
+    }
+    let line_w = std.num.max<i64>(1, std.f64.round(tw.to_f64() / 900.0).to_i64())
+    for col in 1..g.pages_wide {
+        let x = std.f64.round(tw.to_f64() * (col.to_f64() * g.usable_width_mm) / g.poster_width_mm).to_i64()
+        draw_vline(mut preview, x, 0, th.to_i64() - 1, line_w, 228, 87, 46)
+    }
+    for row in 1..g.pages_high {
+        let y = std.f64.round(th.to_f64() * (row.to_f64() * g.usable_height_mm) / g.poster_height_mm).to_i64()
+        draw_hline(mut preview, 0, tw.to_i64() - 1, y, line_w, 228, 87, 46)
+    }
+    let png = image.png_encode(preview) catch {
+        _ => return .Err("No se pudo codificar la vista previa PNG."),
+    }
+    .Ok(png)
+}
+
+fn wrap_text(text: str, max_chars: u64) -> Vec<str> {
+    let lines: Vec<str> = Vec.new()
+    let words = std.text.split_whitespace(text)
+    let current = ""
+    for word in words {
+        if current.is_empty() {
+            current = word.clone()
+        } else if current.len() + 1 + word.len() <= max_chars {
+            current.push(" ")
+            current.push(word)
+        } else {
+            lines.push(current.clone())
+            current = word.clone()
+        }
+    }
+    if !current.is_empty() { lines.push(current) }
+    lines
+}
+
+fn draw_wrapped(
+    mut img: image.Image,
+    x: i64,
+    start_y: i64,
+    text: str,
+    scale: u64,
+    max_width_px: u64,
+    line_height_px: i64,
+    r: u8,
+    g: u8,
+    b: u8,
+) -> i64 {
+    let char_w = std.num.max<u64>(1, 6 * scale)
+    let max_chars = std.num.max<u64>(1, max_width_px / char_w)
+    let y = start_y
+    for line in wrap_text(text, max_chars) {
+        draw_text(mut img, x, y, line, scale, r, g, b)
+        y += line_height_px
+    }
+    y
+}
+
+/// Crea una hoja con el mapa de montaje y las instrucciones de ensamblado.
+pub fn assembly_guide_image(
+    source: view image.Image,
+    g: Grid,
+    dpi: f64,
+    overlap_mm: f64,
+) -> image.Image {
+    let page_w = size_px(g.page_width_mm, dpi)
+    let page_h = size_px(g.page_height_mm, dpi)
+    let page = new_canvas(page_w, page_h)
+    let ink_r: u8 = 24; let ink_g: u8 = 34; let ink_b: u8 = 34
+    let muted_r: u8 = 105; let muted_g: u8 = 115; let muted_b: u8 = 115
+    let margin_px = px(14.0, dpi)
+    let content_w = page_w.to_i64() - 2 * margin_px
+    let y = px(15.0, dpi)
+
+    let title_scale = std.num.max<u64>(1, std.f64.round(px(6.5, dpi).to_f64() / 7.0).to_u64())
+    let sub_scale = std.num.max<u64>(1, std.f64.round(px(3.6, dpi).to_f64() / 7.0).to_u64())
+    let small_scale = std.num.max<u64>(1, std.f64.round(px(2.8, dpi).to_f64() / 7.0).to_u64())
+
+    draw_text(mut page, margin_px, y, "POSTERMAKER - GUIA DE MONTAJE", title_scale, ink_r, ink_g, ink_b)
+    let y2 = y + px(8.5, dpi)
+
+    let partial_row = g.last_row_height_mm() < g.usable_height_mm - 0.5
+    let partial_col = g.last_col_width_mm() < g.usable_width_mm - 0.5
+    let notes = ""
+    if partial_row { notes.push("ultima fila parcial") }
+    if partial_col {
+        if !notes.is_empty() { notes.push(", ") }
+        notes.push("ultima columna parcial")
+    }
+    let extra = if notes.is_empty() { "" } else { " - $notes" }
+    let sub_text = "Poster de ${g.pages_wide} x ${g.pages_high} hojas (${g.total_pages()} paginas) - ${fmt_dec(g.poster_width_cm(), 1)} x ${fmt_dec(g.poster_height_cm(), 1)} cm$extra"
+    draw_text(mut page, margin_px, y2, sub_text, sub_scale, 228, 87, 46)
+    let y3 = y2 + px(6.0, dpi)
+
+    let meta = "Papel: ${g.paper.name()} (${g.orientation.label()}) - Margen: ${fmt_dec(g.margins.left, 0)} mm - Solapamiento: ${fmt_dec(overlap_mm, 0)} mm"
+    draw_text(mut page, margin_px, y3, meta, small_scale, muted_r, muted_g, muted_b)
+    let y4 = y3 + px(6.5, dpi)
+    draw_hline(mut page, margin_px, margin_px + content_w, y4, std.num.max<i64>(1, px(0.3, dpi)), 215, 222, 220)
+    let y5 = y4 + px(6.0, dpi)
+
+    let bottom_reserved = px(68.0, dpi)
+    let diagram_max_h = page_h.to_i64() - y5 - bottom_reserved
+    let diagram_max_w = content_w
+
+    let y_after = y5 + px(4.0, dpi)
+    if diagram_max_h > px(40.0, dpi) && diagram_max_w > px(40.0, dpi) {
+        let aspect = g.poster_width_mm / g.poster_height_mm
+        let mut_dw = diagram_max_w.to_f64()
+        let mut_dh = mut_dw / aspect
+        if mut_dh > diagram_max_h.to_f64() {
+            mut_dh = diagram_max_h.to_f64()
+            mut_dw = mut_dh * aspect
+        }
+        let diag_w = std.num.max<u64>(1, std.f64.round(mut_dw).to_u64())
+        let diag_h = std.num.max<u64>(1, std.f64.round(mut_dh).to_u64())
+        let diag_x = margin_px + (content_w - diag_w.to_i64()) / 2
+        let diag_y = y5 + ((diagram_max_h - diag_h.to_i64()).to_f64() / 2.0).to_i64()
+
+        let thumb = blend_white_30(source, diag_w.to_u32(), diag_h.to_u32())
+        paste_image(mut page, thumb, diag_x, diag_y)
+
+        let white_w = std.num.max<i64>(2, px(0.8, dpi))
+        let line_w = std.num.max<i64>(1, px(0.35, dpi))
+        for c in 1..g.pages_wide {
+            let vx = diag_x + std.f64.round(diag_w.to_f64() * (c.to_f64() * g.usable_width_mm) / g.poster_width_mm).to_i64()
+            draw_vline(mut page, vx, diag_y, diag_y + diag_h.to_i64(), white_w, 255, 255, 255)
+            draw_vline(mut page, vx, diag_y, diag_y + diag_h.to_i64(), line_w, 228, 87, 46)
+        }
+        for r in 1..g.pages_high {
+            let hy = diag_y + std.f64.round(diag_h.to_f64() * (r.to_f64() * g.usable_height_mm) / g.poster_height_mm).to_i64()
+            draw_hline(mut page, diag_x, diag_x + diag_w.to_i64(), hy, white_w, 255, 255, 255)
+            draw_hline(mut page, diag_x, diag_x + diag_w.to_i64(), hy, line_w, 228, 87, 46)
+        }
+        draw_rect_outline(mut page, diag_x, diag_y, diag_x + diag_w.to_i64(), diag_y + diag_h.to_i64(), std.num.max<i64>(1, px(0.4, dpi)), ink_r, ink_g, ink_b)
+
+        let max_dim = std.num.max<u64>(g.pages_wide, g.pages_high)
+        let badge_scale = std.num.max<u64>(1, std.f64.round(px(std.f64.max(2.2, std.f64.min(4.5, 30.0 / max_dim.to_f64())), dpi).to_f64() / 7.0).to_u64())
+        for r in 0..g.pages_high {
+            for c in 0..g.pages_wide {
+                let idx = r * g.pages_wide + c + 1
+                let x0_mm = c.to_f64() * g.usable_width_mm
+                let x1_mm = std.f64.min((c + 1).to_f64() * g.usable_width_mm, g.poster_width_mm)
+                let y0_mm = r.to_f64() * g.usable_height_mm
+                let y1_mm = std.f64.min((r + 1).to_f64() * g.usable_height_mm, g.poster_height_mm)
+                let cx0 = diag_x + std.f64.round(diag_w.to_f64() * x0_mm / g.poster_width_mm).to_i64()
+                let cx1 = diag_x + std.f64.round(diag_w.to_f64() * x1_mm / g.poster_width_mm).to_i64()
+                let cy0 = diag_y + std.f64.round(diag_h.to_f64() * y0_mm / g.poster_height_mm).to_i64()
+                let cy1 = diag_y + std.f64.round(diag_h.to_f64() * y1_mm / g.poster_height_mm).to_i64()
+                let cw = (cx1 - cx0).to_u64()
+                let ch = (cy1 - cy0).to_u64()
+                if cw >= px(8.0, dpi).to_u64() && ch >= px(5.0, dpi).to_u64() {
+                    draw_text_centered(mut page, (cx0 + cx1) / 2, (cy0 + cy1) / 2, "${idx}", badge_scale, ink_r, ink_g, ink_b)
+                }
+            }
+        }
+    }
+
+    let sep_y = y_after + diagram_max_h
+    draw_hline(mut page, margin_px, margin_px + content_w, sep_y, std.num.max<i64>(1, px(0.3, dpi)), 215, 222, 220)
+    let y6 = sep_y + px(4.5, dpi)
+    draw_text(mut page, margin_px, y6, "INSTRUCCIONES DE MONTAJE:", small_scale, ink_r, ink_g, ink_b)
+    let step_scale = std.num.max<u64>(1, std.f64.round(px(2.6, dpi).to_f64() / 7.0).to_u64())
+    let y7 = y6 + px(4.5, dpi)
+    let steps = [
+        "1. IMPRESION: IMPRIME TODAS LAS HOJAS AL 100 % (SIN AJUSTAR A LA PAGINA NI ESCALAR).",
+        "2. RECORTE: CORTA LOS MARGENES BLANCOS SOBRANTES SIGUIENDO LAS MARCAS DE CORTE.",
+        "3. MONTAJE: UNE LAS HOJAS EN ORDEN DE LECTURA: DE IZQUIERDA A DERECHA (C1 -> CN) Y DE ARRIBA A ABAJO.",
+        "4. SOLAPAMIENTO: SI INDICASTE SOLAPAMIENTO, MONTA EL BORDE DE CADA HOJA SOBRE LA PESTANA DE SU VECINA.",
+        "5. AJUSTE FINAL: LA ULTIMA FILA O COLUMNA PUEDE TENER PAPEL BLANCO SOBRANTE; RECORTALO AL MONTAR.",
+    ]
+    let mut_y = y7
+    for step in steps {
+        let next_y = draw_wrapped(mut page, margin_px, mut_y, step, step_scale, content_w.to_u64(), px(3.8, dpi), ink_r, ink_g, ink_b)
+        mut_y = next_y + px(0.6, dpi)
+    }
+
+    let ruler_y = page_h.to_i64() - px(13.0, dpi)
+    let ruler_len = px(50.0, dpi)
+    draw_hline(mut page, margin_px, margin_px + ruler_len, ruler_y, std.num.max<i64>(1, px(0.35, dpi)), ink_r, ink_g, ink_b)
+    let mm: u64 = 0
+    while mm <= 50 {
+        let tick = if mm % 10 == 0 { px(3.0, dpi) } else { px(1.8, dpi) }
+        let tx = margin_px + px(mm.to_f64(), dpi)
+        draw_vline(mut page, tx, ruler_y - tick, ruler_y, std.num.max<i64>(1, px(0.25, dpi)), ink_r, ink_g, ink_b)
+        if mm % 10 == 0 {
+            draw_text(mut page, tx, ruler_y + px(1.5, dpi), "$mm", small_scale, muted_r, muted_g, muted_b)
+        }
+        mm += 5
+    }
+    draw_text_left_middle(mut page, margin_px + ruler_len + px(5.0, dpi), ruler_y - px(1.0, dpi), "<- COMPROBACION: DEBE MEDIR EXACTAMENTE 50 MM AL IMPRIMIR AL 100 %", small_scale, 228, 87, 46)
+    page
+}

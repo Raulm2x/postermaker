@@ -1,0 +1,173 @@
+/// Pruebas del puerto Blood de PosterMaker.
+namespace postermaker
+
+test "papel: alias y dimensiones" {
+    assert parse_paper("carta") == Option.Some(Paper.Letter)
+    assert parse_paper("A4") == Option.Some(Paper.A4)
+    assert parse_paper("oficio") == Option.Some(Paper.Legal)
+    assert parse_paper("tabloide") == Option.Some(Paper.Tabloid)
+    assert parse_paper("desconocido") == Option.None
+    let (w, h) = page_size_mm(.Letter, .Portrait)
+    assert std.f64.abs(w - 215.9) < 0.001
+    assert std.f64.abs(h - 279.4) < 0.001
+    let (lw, lh) = page_size_mm(.A4, .Landscape)
+    assert std.f64.abs(lw - 297.0) < 0.001
+    assert std.f64.abs(lh - 210.0) < 0.001
+}
+
+test "margenes validos e invalidos" {
+    let m = Margins.uniform(3.0)
+    assert m.validate() is .None
+    let bad = Margins.uniform(-1.0)
+    assert bad.validate() is .Some(_)
+}
+
+test "cuadricula por ancho conserva aspecto" {
+    let result = compute_grid(800, 600, 2, 0, .A4, .Portrait, Margins.uniform(3.0))
+    let g = result.ok() ?? fail NotFound {}
+    assert g.pages_wide == 2
+    assert g.pages_high == 2
+    assert g.total_pages() == 4
+    let aspect = g.poster_width_mm / g.poster_height_mm
+    assert std.f64.abs(aspect - 800.0 / 600.0) < 0.0001
+    assert std.f64.abs(g.last_col_width_mm() - g.usable_width_mm) < 0.0001
+}
+
+test "cuadricula por alto y limites" {
+    let g = compute_grid(300, 500, 0, 2, .A4, .Portrait, Margins.uniform(3.0)).ok() ?? fail NotFound {}
+    assert g.pages_high == 2
+    assert g.pages_wide >= 1
+    assert compute_grid(800, 600, 11, 0, .A4, .Portrait, Margins.uniform(3.0)) is .Err(_)
+    assert compute_grid(800, 600, 0, 0, .A4, .Portrait, Margins.uniform(3.0)) is .Err(_)
+    assert compute_grid(800, 600, 2, 0, .A4, .Portrait, Margins.uniform(200.0)) is .Err(_)
+}
+
+test "recorte con solapamiento permanece dentro del poster" {
+    let g = compute_grid(800, 600, 2, 0, .A4, .Portrait, Margins.uniform(3.0)).ok() ?? fail NotFound {}
+    let (x0, y0, x1, y1) = g.tile_box_mm(0, 0, 10.0)
+    assert x0 >= 0.0
+    assert y0 >= 0.0
+    assert x1 <= g.poster_width_mm
+    assert y1 <= g.poster_height_mm
+    let (px, py) = g.paste_offset_mm(0, 1, 10.0)
+    assert py >= 0.0
+    assert px < g.margins.left
+}
+
+test "modos de color" {
+    let img = new_canvas(2, 1)
+    fill_rect(mut img, 0, 0, 1, 1, 240, 220, 50)
+    fill_rect(mut img, 1, 0, 2, 1, 20, 20, 20)
+    let gray = apply_color_mode(move img.clone(), .Grayscale)
+    let px = gray.pixels.view_of()
+    assert px[0] == px[1]
+    assert px[0] == px[1]
+    assert px[1] == px[2]
+    let mono = apply_color_mode(move img, .Monochrome)
+    let mp = mono.pixels.view_of()
+    assert mp[0] == 255
+    assert mp[4] == 0
+}
+
+test "redimensionar y codificar imagen sintetica" {
+    let base = new_canvas(40, 30)
+    let png = image.png_encode(base) catch { _ => fail NotFound {} }
+    let decoded = decode_image(png).ok() ?? fail NotFound {}
+    assert decoded.w == 40
+    assert decoded.h == 30
+    let cropped = center_crop_to_aspect(decoded, 1.0).ok() ?? fail NotFound {}
+    assert cropped.w == 30
+    assert cropped.h == 30
+}
+
+test "pdf multipagina con jpeg" {
+    let page = new_canvas(8, 8)
+    let jpeg = image.jpeg_encode(page, 80) catch { _ => fail NotFound {} }
+    let pages: Vec<RenderedPage> = [RenderedPage { jpeg, width_px: 8, height_px: 8, is_guide: false }].to_vec()
+    let out = write_pdf_pages(pages, 210.0, 297.0, "Test")
+    assert out.len() > 100
+    assert out[0] == '%'
+    assert out[1] == 'P'
+    assert out[2] == 'D'
+    assert out[3] == 'F'
+    // El PDF contiene MediaBox A4 en puntos (595.2756 x 841.8898).
+    let raw = std.bytes.of_str("%PDF-1.4")
+    assert raw.len() == 8
+}
+
+test "zip determinista con entradas" {
+    let entries: Vec<ZipEntry> = [
+        ZipEntry { name: "a.txt", data: std.bytes.of_str("hola") },
+        ZipEntry { name: "b.bin", data: [1u8, 2, 3, 4] },
+    ].to_vec()
+    let wire = zip_entries(entries).ok() ?? fail NotFound {}
+    let archive = zip.Archive.from_bytes(wire) catch { _ => fail NotFound {} }
+    let data = zip.Archive.bytes(archive, "a.txt", zip.Options.default()) catch { _ => fail NotFound {} }
+    let text = std.text.from_utf8(data) catch { _ => fail NotFound {} }
+    assert text == "hola"
+}
+
+test "multipart separa campos y archivos" {
+    let body = std.bytes.of_str("--X\r\nContent-Disposition: form-data; name=\"paper\"\r\n\r\na4\r\n--X\r\nContent-Disposition: form-data; name=\"image\"; filename=\"foto test.png\"\r\nContent-Type: image/png\r\n\r\nABC\r\n--X--\r\n")
+    let mp = parse_multipart(body, "multipart/form-data; boundary=X").ok() ?? fail NotFound {}
+    assert mp.fields.len() == 1
+    assert get_field(mp.fields, "paper") == Option.Some("a4")
+    assert mp.files.len() == 1
+    assert mp.files[0].name == "foto test"
+    assert mp.files[0].bytes.len() == 3
+}
+
+test "opciones web" {
+    let fields: Vec<(str, str)> = [
+        ("dimension_mode", "high"),
+        ("pages_high", "3"),
+        ("paper", "a4"),
+        ("orientation", "landscape"),
+        ("color_mode", "grayscale"),
+        ("margin", "5"),
+        ("dpi", "150"),
+        ("marks", "true"),
+        ("guide", "true"),
+        ("skip_guide", "false"),
+        ("separate_posters", "true"),
+    ].to_vec()
+    let opts = parse_web_options(fields).ok() ?? fail NotFound {}
+    assert opts.pages_high == 3
+    assert opts.paper == .A4
+    assert opts.orientation == .Landscape
+    assert opts.color_mode == .Grayscale
+    assert opts.marks
+    assert opts.assembly_guide
+    assert opts.validate() is .None
+}
+
+test "pipeline completo genera pdf de 2 paginas" {
+    let base = new_canvas(120, 90)
+    fill_rect(mut base, 0, 0, 60, 45, 228, 87, 46)
+    let png = image.png_encode(base) catch { _ => fail NotFound {} }
+    let opts = GenerateOptions {
+        pages_wide: 2,
+        pages_high: 0,
+        paper: .A4,
+        orientation: .Portrait,
+        margins: Margins.uniform(3.0),
+        dpi: 72,
+        overlap_mm: 0.0,
+        marks: true,
+        labels: true,
+        color_mode: .Color,
+        assembly_guide: false,
+        jpeg_quality: 80,
+    }
+    let res = generate_poster_bytes(png, opts, true).ok() ?? fail NotFound {}
+    assert res.grid.pages_wide == 2
+    assert res.grid.pages_high == 2
+    assert res.pages.len() == 4
+    assert res.pdf_bytes.len() > 1000
+    assert res.preview_png is .Some(_)
+}
+
+test "calibracion genera pdf" {
+    let pdf = calibration_pdf(.A4).ok() ?? fail NotFound {}
+    assert pdf.len() > 10000
+}

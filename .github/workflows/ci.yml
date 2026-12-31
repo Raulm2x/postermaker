@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [develop, main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          set -e
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            curl ca-certificates gnupg unzip zstd pkg-config \
+            libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
+            libfreetype-dev libharfbuzz-dev libfontconfig-dev
+          curl -sSL https://apt.llvm.org/llvm.sh -o /tmp/llvm.sh
+          chmod +x /tmp/llvm.sh
+          sudo /tmp/llvm.sh 19
+          sudo apt-get install -y --no-install-recommends lld-19
+          sudo ln -sf /usr/bin/clang-19 /usr/bin/clang
+          sudo ln -sf /usr/bin/clang++-19 /usr/bin/clang++
+          sudo ln -sf /usr/bin/lld-19 /usr/bin/lld
+          sudo ln -sf /usr/bin/ld.lld-19 /usr/bin/ld.lld
+          clang --version
+
+      - name: Install Blood 0.0.28
+        run: |
+          set -e
+          mkdir -p "$HOME/.blood/toolchains/v0.0.28" "$HOME/.blood/bin"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz" \
+            | tar -xz -C "$HOME/.blood/toolchains/v0.0.28"
+          ln -sfn toolchains/v0.0.28 "$HOME/.blood/default"
+          ln -sfn ../default/blood "$HOME/.blood/bin/blood"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install wgpu-native v29
+        run: |
+          set -e
+          mkdir -p "$HOME/.local/wgpu-native"
+          curl -fsSL -o /tmp/wgpu-linux.zip "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip"
+          unzip -q -o /tmp/wgpu-linux.zip -d "$HOME/.local/wgpu-native"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test/runtime dependencies
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install -q --upgrade pip
+          .venv/bin/pip install -q -e ".[dev]"
+
+      - name: Test and build Blood
+        run: |
+          set -e
+          export PATH="$HOME/.blood/bin:$PATH"
+          export BLOOD_CPU=generic
+          .venv/bin/pytest -q
+          cat > /tmp/wgpu-clang-test <<WRAPPER
+          #!/bin/sh
+          exec clang -DUI_LINUX_HAS_WGPU=1 -L"$HOME/.local/wgpu-native/lib" -Wl,-rpath,"$HOME/.local/wgpu-native/lib" "\$@"
+          WRAPPER
+          cat > /tmp/wgpu-clang-release <<WRAPPER
+          #!/bin/sh
+          exec clang -DUI_LINUX_HAS_WGPU=1 -L"$HOME/.local/wgpu-native/lib" -Wl,-rpath,'\$ORIGIN/../lib' "\$@"
+          WRAPPER
+          chmod +x /tmp/wgpu-clang-test /tmp/wgpu-clang-release
+          cd blood
+          blood check .
+          BLOOD_CC=/tmp/wgpu-clang-test blood test
+          BLOOD_CC=/tmp/wgpu-clang-release blood build --release postermaker.main -o /tmp/postermaker-blood
+          BLOOD_CC=/tmp/wgpu-clang-release blood build --release postermaker_gui.main -o /tmp/postermaker-gui

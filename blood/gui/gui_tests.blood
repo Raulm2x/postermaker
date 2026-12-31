@@ -1,0 +1,148 @@
+/// Pruebas de la interfaz nativa Blood.
+namespace postermaker_gui
+
+test "helpers de rutas y nombres" {
+    assert stem("/home/fotos/paisaje.png") == "paisaje"
+    assert stem("foto") == "foto"
+    assert is_image_name("Foto.JPG")
+    assert is_image_name("x.webp")
+    assert !is_image_name("documento.pdf")
+    assert parent_dir("/home/fotos") == "/home"
+    assert parent_dir("/") == "/"
+}
+
+test "opciones desde el estado" {
+    let s = AppState {
+        dim_mode: 1,
+        pages: 4,
+        paper: .A4,
+        orientation: .Landscape,
+        color_mode: .Grayscale,
+        margin: 5.0,
+        overlap: 2.0,
+        dpi: 150,
+        marks: true,
+        labels: true,
+        guide: true,
+    }
+    let o = options_from_state(s)
+    assert o.pages_wide == 0
+    assert o.pages_high == 4
+    assert o.paper == .A4
+    assert o.orientation == .Landscape
+    assert o.color_mode == .Grayscale
+    assert o.marks && o.labels && o.assembly_guide
+    assert o.validate() is .None
+}
+
+test "mensajes actualizan el estado" {
+    let s = AppState {}
+    let cmds = ui.Cmds.new<Msg>()
+    update_app(mut s, Msg.TogglePaperMenu, mut cmds)
+    assert s.paper_menu_open
+    update_app(mut s, Msg.SetPaper(.Legal), mut cmds)
+    assert !s.paper_menu_open
+    update_app(mut s, Msg.ToggleDpiMenu, mut cmds)
+    assert s.dpi_menu_open
+    update_app(mut s, Msg.SetDpi(300), mut cmds)
+    assert !s.dpi_menu_open
+    update_app(mut s, Msg.SetOrientation(.Landscape), mut cmds)
+    update_app(mut s, Msg.SetColor(.Monochrome), mut cmds)
+    update_app(mut s, Msg.ToggleSizeMenu, mut cmds)
+    assert s.size_menu_open
+    update_app(mut s, Msg.SetPages(5), mut cmds)
+    assert !s.size_menu_open
+    update_app(mut s, Msg.SetDpi(600), mut cmds)
+    update_app(mut s, Msg.ToggleMarks, mut cmds)
+    update_app(mut s, Msg.ToggleGuide, mut cmds)
+    assert s.paper == .Legal
+    assert s.orientation == .Landscape
+    assert s.color_mode == .Monochrome
+    assert s.pages == 5
+    assert s.dpi == 600
+    assert s.marks && s.guide
+    update_app(mut s, Msg.AddImage, mut cmds)
+    assert s.pending_file_dialog
+    s.picker_open = true
+    update_app(mut s, Msg.ClosePicker, mut cmds)
+    assert !s.picker_open
+    assert s.light
+    assert theme_mode(s) is .Light
+    update_app(mut s, Msg.ToggleTheme, mut cmds)
+    assert !s.light
+    assert theme_mode(s) is .Dark
+    update_app(mut s, Msg.ToggleTheme, mut cmds)
+    assert s.light
+    update_app(mut s, Msg.PickFile("/tmp/a.png"), mut cmds)
+    assert s.pending_add.len() == 1
+    s.sources.push(SourceItem { name: "a", path: "/tmp/a.png", w: 10, h: 10, image_id: ui.ImageId.none(), thumb_id: ui.ImageId.none() })
+    update_app(mut s, Msg.Generate, mut cmds)
+    assert s.pending_generate
+}
+
+test "parseo de rutas del selector del sistema" {
+    let paths = parse_chooser_paths("/home/a/foto 1.jpg\n/home/a/foto2.png\n\n")
+    assert paths.len() == 2
+    assert paths[0] == "/home/a/foto 1.jpg"
+    assert paths[1] == "/home/a/foto2.png"
+    assert parse_chooser_paths("").len() == 0
+}
+
+test "listar directorio separa carpetas e imagenes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.test.TempDir.with_prefix("pm-gui-list") catch { _ => fail NotFound {} }
+        defer std.test.TempDir.close_quiet(move td)
+        let sub = std.test.TempDir.join(td, "sub") catch { _ => fail NotFound {} }
+        std.sys.Fs.make_dir_all(sub) catch { std.sys.IoError { .. } => fail NotFound {} }
+        let png = std.test.TempDir.join(td, "foto.png") catch { _ => fail NotFound {} }
+        let txt = std.test.TempDir.join(td, "notas.txt") catch { _ => fail NotFound {} }
+        std.sys.write_text(png, "x") catch { std.sys.IoError { .. } => fail NotFound {} }
+        std.sys.write_text(txt, "x") catch { std.sys.IoError { .. } => fail NotFound {} }
+        let entries = match list_directory(std.test.TempDir.path(td)) {
+            .Ok(v) => v,
+            .Err(_) => fail NotFound {},
+        }
+        assert entries.len() == 2
+        assert entries[0].is_dir && entries[0].name == "sub"
+        assert !entries[1].is_dir && entries[1].name == "foto.png"
+    }
+}
+
+test "generar y calibrar desde la app nativa" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.test.TempDir.with_prefix("pm-gui-gen") catch { _ => fail NotFound {} }
+        defer std.test.TempDir.close_quiet(move td)
+        let out_dir = std.test.TempDir.path(td)
+        let img_path = std.test.TempDir.join(td, "origen.png") catch { _ => fail NotFound {} }
+        let canvas = postermaker.new_canvas(120, 90)
+        postermaker.fill_rect(mut canvas, 0, 0, 60, 45, 228, 87, 46)
+        let png = image.png_encode(canvas) catch { _ => fail NotFound {} }
+        std.sys.Fs.write(img_path, png) catch { std.sys.IoError { .. } => fail NotFound {} }
+
+        let s = AppState {}
+        s.output_dir = out_dir.clone()
+        s.sources.push(SourceItem { name: "origen", path: img_path.clone(), w: 120, h: 90, image_id: ui.ImageId.none(), thumb_id: ui.ImageId.none() })
+        s.selected = 0
+        s.generating = true
+        s.pages = 2
+        s.dpi = 72
+        generate_now(mut s)
+        assert s.error_msg == ""
+        assert !s.generating
+        if s.last_result is .Some(res) {
+            assert std.sys.Fs.exists(res.path) catch { std.sys.IoError { .. } => false }
+        } else {
+            fail NotFound {}
+        }
+
+        s.paper = .A4
+        calibrate_now(mut s)
+        assert s.error_msg == ""
+        if s.last_result is .Some(res) {
+            assert res.path.ends_with("calibracion-a4.pdf")
+            assert std.sys.Fs.exists(res.path) catch { std.sys.IoError { .. } => false }
+        } else {
+            fail NotFound {}
+        }
+    }
+}
