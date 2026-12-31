@@ -407,7 +407,9 @@ def test_web_main_module_executable(monkeypatch: pytest.MonkeyPatch) -> None:
     import runpy
     called = []
     monkeypatch.setattr(web, "main", lambda argv=None: called.append(argv) or 0)
-    runpy.run_module("postermaker.web", run_name="__main__")
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_module("postermaker.web", run_name="__main__")
+    assert exc.value.code == 0
     assert len(called) == 1
 
 
