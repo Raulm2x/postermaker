@@ -5,5 +5,5 @@ Comment=Convierte una imagen en un póster imprimible dividido en hojas
 Exec=postermaker-gui %F
 Icon=postermaker
 Terminal=false
-Categories=Graphics;Office;
+Categories=Graphics;
 MimeType=image/jpeg;image/png;image/webp;

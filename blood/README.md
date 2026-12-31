@@ -9,11 +9,11 @@ El objetivo es ofrecer el mismo flujo de trabajo (CLI + interfaz web) en un úni
 * Blood `0.0.28` o compatible (`export PATH="$HOME/.blood/bin:$PATH"`).
 * Clang 16+ para compilar (Clang 19+ para la app nativa `pkg/ui`).
 * Para el servidor web no se necesita TLS ni configuración adicional: escucha en HTTP local.
-* Para la **app de escritorio nativa** en Linux: `wgpu-native` v29 (`libwgpu_native.so`), Wayland/XCB, xkbcommon, FreeType, HarfBuzz, Fontconfig y un driver Vulkan. En este proyecto `vendor/ui` incluye los encabezados `webgpu/` y se usa el wrapper `~/.local/bin/wgpu-clang` vía `BLOOD_CC` (ya configurado en bash/fish):
+* Para la **app de escritorio nativa** en Linux: `wgpu-native` v29 (`libwgpu_native.so`), Wayland/XCB, xkbcommon, FreeType, HarfBuzz, Fontconfig y un driver Vulkan. En este proyecto `vendor/ui` incluye los encabezados `webgpu/` y se usa un wrapper de clang vía `BLOOD_CC`:
   ```sh
   export BLOOD_CC="$HOME/.local/bin/wgpu-clang"
   ```
-  El wrapper solo añade `-L$HOME/.local/wgpu-native/lib` y el `rpath`; los headers están vendorizados para cumplir el confinamiento de paquetes externos de Blood.
+  El wrapper solo añade `-DUI_LINUX_HAS_WGPU=1`, `-L$HOME/.local/wgpu-native/lib` y el `rpath`; los headers están vendorizados para cumplir el confinamiento de paquetes externos de Blood.
 
 ## Compilar, probar y ejecutar
 
@@ -22,8 +22,8 @@ cd blood
 blood test
 blood check .
 blood lint .
-blood build -o postermaker-blood                      # CLI + servidor web
-blood build postermaker_gui.main -o postermaker-gui   # app nativa de escritorio
+blood build --release postermaker.main -o postermaker-blood        # CLI + servidor web (sin pkg/ui)
+blood build --release postermaker_gui.main -o postermaker-gui      # app nativa de escritorio
 ```
 
 Ejecutar el binario:
@@ -144,8 +144,19 @@ Los trabajos se guardan bajo `POSTERMAKER_OUTPUT` (por defecto `/tmp/postermaker
 | `web.blood` / `web_parse.blood` | Servidor HTTP y parser multipart. |
 | `text_draw.blood` | Primitivas de dibujo y fuente bitmap 5×7 (sin dependencias de fuentes del sistema). |
 | `core_tests.blood` | Pruebas de cuadrícula, colores, PDF, ZIP, multipart, pipeline y calibración. |
-| `gui.blood` / `gui_tests.blood` | App nativa `pkg/ui` (ventana, vista previa, ajustes, selector de archivos, generación, calibración) y sus pruebas. |
+| `gui/gui.blood` / `gui/gui_tests.blood` | App nativa `pkg/ui` (ventana, vista previa, ajustes, selector de archivos, generación, calibración) y sus pruebas. |
+| `gui/package.blood` | Paquete Blood independiente de la app nativa (depende del backend y de `ui`). |
 | `workspace.blood` / `vendor/` | Workspace local para compilar `pkg/ui` con `wgpu-native` sin el confinamiento de headers de paquetes externos. |
+
+## Empaquetado de release
+
+Desde la raíz del repositorio:
+
+```bash
+./scripts/build_blood_release.sh
+```
+
+Genera en `dist/` el binario Python legacy, los `.tar.zst` de CLI/web y GUI (con `libwgpu_native.so` y `rpath` relativo), la AppImage y `SHA256SUMS.txt`. Los workflows `.github/workflows/ci.yml` y `release.yml` automatizan las pruebas/builds y la publicación de assets al crear un tag `vX.Y.Z`.
 
 ## Diferencias conocidas respecto a la versión Python
 
