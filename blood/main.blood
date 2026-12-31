@@ -1,6 +1,6 @@
 namespace postermaker
 
-const VERSION: str = "0.1.0"
+const VERSION: str = "0.4.0"
 
 struct CliArgs {
     images: Vec<str> = Vec.new()
