@@ -1,0 +1,12 @@
+Package {
+    name: "postermaker_gui"
+    version: "0.4.0"
+    entry: "postermaker_gui.main"
+    deps: [
+        Dep { name: "postermaker_blood", source: .Path { path: ".." }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "ui.app", source: .Path { path: "../vendor/ui.app" }, allow_ffi: true }
+        Dep { name: "ui", source: .Path { path: "../vendor/ui" }, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Path { path: "../vendor/ui-tokens" } }
+    ]
+}

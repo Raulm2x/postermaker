@@ -312,9 +312,9 @@ pub fn paint_plus(mut c: ui.canvas.Ctx, ink: ui.Color) {
 }
 
 pub fn paint_check(mut c: ui.canvas.Ctx, ink: ui.Color) {
-    let st = ui.canvas.StrokeStyle { width: 2.0, ink, caps: ui.CAP_ROUND }
-    c.line(ui.canvas.Pt.new(4.0, 10.0), ui.canvas.Pt.new(8.0, 14.0), st)
-    c.line(ui.canvas.Pt.new(8.0, 14.0), ui.canvas.Pt.new(16.0, 5.0), st)
+    let st = ui.canvas.StrokeStyle { width: 2.2, ink, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(8.2, 14.8), ui.canvas.Pt.new(12.0, 18.4), st)
+    c.line(ui.canvas.Pt.new(12.0, 18.4), ui.canvas.Pt.new(19.8, 9.6), st)
 }
 
 pub fn paint_check_small(mut c: ui.canvas.Ctx, ink: ui.Color) {
