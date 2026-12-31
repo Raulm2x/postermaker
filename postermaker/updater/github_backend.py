@@ -79,6 +79,30 @@ def check_github_release(current_version: str) -> dict[str, Any]:
         }
 
 
+def select_linux_asset(assets: list[dict[str, Any]]) -> tuple[str, str] | None:
+    """Elige el archivo portable Linux (Python) entre los assets de una release."""
+    preferred: list[tuple[str, str]] = []
+    fallback: list[tuple[str, str]] = []
+    for asset in assets:
+        name = str(asset.get("name", "")).lower()
+        url = asset.get("browser_download_url")
+        if not url or not name.endswith((".tar.gz", ".tgz", ".zip")):
+            continue
+        if "postermaker" not in name:
+            continue
+        if any(token in name for token in ("windows", "macos", "darwin", "postermaker-gui", "postermaker-blood")):
+            continue
+        if "linux" in name and "x86_64" in name:
+            preferred.append((name, url))
+        else:
+            fallback.append((name, url))
+    if preferred:
+        return preferred[0]
+    if fallback:
+        return fallback[0]
+    return None
+
+
 def apply_github_update(latest_version: str) -> tuple[bool, str | None, str | None, bool]:
     """
     Descarga e instala la actualización desde GitHub Releases.
@@ -95,19 +119,11 @@ def apply_github_update(latest_version: str) -> tuple[bool, str | None, str | No
             release_data = json.loads(resp.read().decode("utf-8"))
 
         assets = release_data.get("assets", [])
-        download_url = None
-        is_archive = False
-
-        for asset in assets:
-            name = asset.get("name", "").lower()
-            if "postermaker" in name:
-                download_url = asset.get("browser_download_url")
-                if name.endswith((".tar.gz", ".tgz", ".zip")):
-                    is_archive = True
-                break
-
-        if not download_url:
+        selected = select_linux_asset(assets)
+        if selected is None:
             return False, f"La release v{latest_version} no incluye binario descargable.", "No hay binarios precompilados en la release de GitHub.", True
+        _asset_name, download_url = selected
+        is_archive = True
 
         installed_bin = Path.home() / ".local/bin/postermaker"
         installed_bin.parent.mkdir(parents=True, exist_ok=True)
